@@ -1,13 +1,14 @@
-"""API dollars of each model's usage that move a quota window by one percentage point.
+"""API dollars of each model's usage that move a quota window by one percentage point: the
+API value one point holds when spent on that model.
 
-A provider's accounts on one plan share a price per point, so a window's readings across all
+A provider's accounts on one plan get the same value per point, so a window's readings across all
 of them are fitted together against all of the tool's local usage: no request needs to be
 attributed to an account. Readings are whole points that trail usage by a minute or more, so
 a short interval's rise is a noisy measure of its usage. The sample unit is therefore a run
 of consecutive intervals between readings that holds enough usage for a few points of rise
 and lasts long enough that little of its rise shows in the next unit.
 Units are cut by usage and reading times alone, never by the rise they are fitted to, which
-would bias every price. A unit ends where any account's reading falls, its reset time moves,
+would bias every value. A unit ends where any account's reading falls, its reset time moves,
 or it reads 100%; those intervals are left out. Rises that local usage does not explain, such
 as use on the provider's website, are measured from idle time, the intervals with no local
 usage in them or in the hours of readout lag before them, and that rate times each unit's hours is
@@ -16,7 +17,7 @@ that runs at all hours. Each unit's remaining rise is fitted by non-negative lea
 on each model's API dollars in it. Intervals are percentile ranges of a stationary block bootstrap whose expected
 block length is chosen from the data (Politis and White 2004, with the 2009 correction).
 Each model's fit is checked against the units it had to itself, and against fits of each
-half of the window, which show a price that changed within it.
+half of the window, which show a value that changed within it.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ READOUT_LAG = timedelta(hours=3)
 BOOTSTRAP_DRAWS = 1000
 # A unit is a model's own, for the single-model check, when the model spent this share of it.
 SINGLE_MODEL_SHARE = 0.97
-# A model's own units needed to price its token kinds.
+# A model's own units needed to value its token kinds.
 MIN_KIND_UNITS = 20
 # The share of a unit's rise that may show in the next unit, which sets how long units last.
 LAG_SHARE = 0.1
@@ -278,14 +279,14 @@ def _ratio_range(dollars: np.ndarray, points: np.ndarray,
             float(np.percentile(draws, 97.5)))
 
 
-def single_model_prices(elementary: list[tuple], elementary_dollars: np.ndarray,
+def single_model_values(elementary: list[tuple], elementary_dollars: np.ndarray,
                         unit_spans: list[tuple], spend: np.ndarray, rise: np.ndarray,
                         lag: timedelta, seed: int) -> list[dict[str, Any]]:
-    """Each model's price from the units it had to itself, as a check on the joint fit.
+    """Each model's value per point from the units it had to itself, as a check on the joint fit.
 
     A unit counts for a model when the model spent at least SINGLE_MODEL_SHARE of the unit's
     usage and of the usage in the readout lag before it, whose rise can still show in the
-    unit. The price is the units' dollars over their rise, with a stationary block bootstrap
+    unit. The value is the units' dollars over their rise, with a stationary block bootstrap
     range over them in time order."""
     ends = np.array([end.timestamp() for _, end, *_ in elementary])
     cumulative = np.vstack([np.zeros(spend.shape[1]), np.cumsum(elementary_dollars, axis=0)])
@@ -349,7 +350,7 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
         return result
     drift, idle_hours = idle_rate(intervals, interval_dollars.sum(axis=1))
     lag = readout_lag(intervals, interval_dollars.sum(axis=1))
-    # Enough usage for about points of rise at the window's overall price. A unit's rise
+    # Enough usage for about points of rise at the window's overall value per point. A unit's rise
     # from usage in its last lag shows in the next unit, about lag over its length, so a
     # unit lasts long enough to keep that near LAG_SHARE.
     threshold = points * interval_dollars[usable].sum() / rises[usable].sum()
@@ -370,13 +371,13 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
     estimate, low, high, mean_block = _joint_fit(a, b, rng)
     per_point = _per_point
     # Each half of the window, split where half its usage is reached, fitted on its own:
-    # a model whose halves' ranges do not overlap changed price within the window.
+    # a model whose halves' ranges do not overlap changed value within the window.
     split = int(np.searchsorted(np.cumsum(spend.sum(axis=1)), spend.sum() / 2))
     halves: list[tuple | None] = []
     for part in (slice(0, split), slice(split, None)):
         halves.append(_joint_fit(a[part], b[part], rng) if len(b[part]) >= 10 else None)
 
-    alone = single_model_prices(elementary, interval_dollars, intervals, spend, b, lag, seed)
+    alone = single_model_values(elementary, interval_dollars, intervals, spend, b, lag, seed)
     result.update({
         "readout_lag_minutes": lag.total_seconds() / 60,
         "points": float(sum(rise for _, _, rise in intervals)),
@@ -386,7 +387,7 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
             "model": name,
             "api_usd": float(spend[:, index].sum()),
             "usd_per_point": per_point(estimate[index]),
-            # A smaller coefficient is a higher price, so the bounds swap.
+            # A smaller coefficient is a higher value, so the bounds swap.
             "usd_per_point_low": per_point(high[index]),
             "usd_per_point_high": per_point(low[index]),
             **alone[index],
@@ -410,16 +411,16 @@ def kind_check(names: list[str], spend: np.ndarray, kind_spend: np.ndarray,
                read_spend: np.ndarray, model_mix: np.ndarray, rise: np.ndarray,
                rng: np.random.Generator) -> dict[str, Any]:
     """Whether a window counts each kind of token at its list price, and whether the models'
-    prices still differ once cache reads are priced on their own.
+    values per point still differ once cache reads are valued on their own.
 
-    The first fit prices each kind's list-price dollars within each model, on the units in
+    The first fit values each kind's list-price dollars within each model, on the units in
     which that model spent at least SINGLE_MODEL_SHARE, so that a difference between models
     cannot pass for one between kinds: kinds the window counts at list price share one
-    price per point. The second fits each model's dollars other than cache reads, with all
-    models' cache reads as one more term: model prices that move together here differed by
-    their share of cache reads. Each model's price is also predicted from its own mix of
-    kinds at the kind prices of the model with the most usage priced by kind: a model whose
-    fitted price matches its prediction differs from that model only by its mix."""
+    value per point. The second fits each model's dollars other than cache reads, with all
+    models' cache reads as one more term: model values that move together here differed by
+    their share of cache reads. Each model's value is also predicted from its own mix of
+    kinds at the kind values of the model with the most usage valued by kind: a model whose
+    fitted value matches its prediction differs from that model only by its mix."""
     def priced(labels: list[str], a: np.ndarray) -> list[dict[str, Any]]:
         estimate, low, high, _ = _joint_fit(a, rise, rng)
         return [{"name": label, "api_usd": float(a[:, index].sum()),
@@ -474,24 +475,24 @@ def print_kinds(check: dict[str, Any]) -> None:
                 for model, fit in check["by_kind"].items()]
     if not sections:
         print(f"  by token kind: no model ran alone in {MIN_KIND_UNITS} units or more")
-    sections.append(("by model, with cache reads priced apart", check["models_without_cache_reads"]))
+    sections.append(("by model, with cache reads valued apart", check["models_without_cache_reads"]))
     for title, rows in sections[:-1]:
         print(f"  {title}:")
         for row in rows:
             print(f"    {row['name']:<26} ${row['api_usd']:>9,.0f}"
-                  f"  {money(row['usd_per_point'], 'no rise'):>10} per point"
+                  f"  {money(row['usd_per_point'], 'no rise'):>10} of API usage per point"
                   f"  (95% {money(row['usd_per_point_low'], 'no rise')} to"
                   f" {money(row['usd_per_point_high'], 'unbounded')})")
     if check["mix_predicted_usd_per_point"]:
-        print(f"  each model's mix of token kinds at {check['mix_reference']}'s kind prices "
-              f"(the model's own price if it differs from {check['mix_reference']} only by mix):")
-        for name, price in check["mix_predicted_usd_per_point"].items():
-            print(f"    {name:<26} {money(price, 'none'):>10} per point")
+        print(f"  each model's mix of token kinds at {check['mix_reference']}'s kind values "
+              f"(its own value if it differs from {check['mix_reference']} only by mix):")
+        for name, value in check["mix_predicted_usd_per_point"].items():
+            print(f"    {name:<26} {money(value, 'none'):>10} of API usage per point")
     for title, rows in sections[-1:]:
         print(f"  {title}:")
         for row in rows:
             print(f"    {row['name']:<26} ${row['api_usd']:>9,.0f}"
-                  f"  {money(row['usd_per_point'], 'no rise'):>10} per point"
+                  f"  {money(row['usd_per_point'], 'no rise'):>10} of API usage per point"
                   f"  (95% {money(row['usd_per_point_low'], 'no rise')} to"
                   f" {money(row['usd_per_point_high'], 'unbounded')})")
 
@@ -504,7 +505,7 @@ def disagrees(model: dict[str, Any]) -> bool:
 
 
 def changed(model: dict[str, Any]) -> bool:
-    """Whether a model's price ranges in the window's two halves do not overlap, among
+    """Whether a model's value ranges in the window's two halves do not overlap, among
     models with at least 5% of their usage in each half."""
     halves = model.get("halves")
     if not halves or min(h["api_usd"] for h in halves) < 0.05 * model["api_usd"]:
@@ -532,10 +533,10 @@ def print_fit(result: dict[str, Any]) -> None:
 
     print(f"  readings trail usage by {result['readout_lag_minutes']:.0f} minutes on average, "
           f"so each unit lasts at least {result['readout_lag_minutes'] / LAG_SHARE / 60:.1f} hours")
-    # No price means the fit found no rise from that model's usage.
+    # No value means the fit found no rise from that model's usage.
     for model in result["models"]:
         line = (f"  {model['model']:<28} ${model['api_usd']:>9,.0f}"
-                f"  {money(model['usd_per_point'], 'no rise'):>10} per point"
+                f"  {money(model['usd_per_point'], 'no rise'):>10} of API usage per point"
                 f"  (95% {money(model['usd_per_point_low'], 'no rise')} to"
                 f" {money(model['usd_per_point_high'], 'unbounded')})")
         if "alone_usd_per_point" in model:

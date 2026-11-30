@@ -3115,8 +3115,8 @@ def main(argv: list[str] | None = None):
     command("quota-history", "Audit API-equivalent usage across every observed fixed quota "
                              "period", quota_db, as_json)
     command("record-quota", "Fetch and retain current provider quota percentages", quota_db)
-    rates = command("model-rates", "API dollars of each model's usage that move a quota window "
-                                   "by one point, fitted across the provider's accounts",
+    rates = command("model-rates", "The API value one point of a quota window holds for each "
+                                   "model, fitted across the provider's accounts",
                     quota_db, as_json)
     rates.add_argument("--window", action="append", metavar="PROVIDER:BUCKET",
                        help="A recorded window, such as anthropic:1w or anthropic:Fable:1w "
@@ -3124,8 +3124,8 @@ def main(argv: list[str] | None = None):
     rates.add_argument("--points", type=float, default=5,
                        help="Points of rise per sample unit (default: 5)")
     rates.add_argument("--kinds", action="store_true",
-                       help="Also price each kind of token, and each model with cache reads "
-                            "priced apart, to see whether model prices reflect cache use")
+                       help="Also value each kind of token, and each model with cache reads "
+                            "valued apart, to see whether model values reflect token mix")
     rates.add_argument("--from", dest="start", metavar="DATE",
                        help="Fit readings from this UTC date or time")
     rates.add_argument("--to", dest="end", metavar="DATE",
