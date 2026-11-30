@@ -528,6 +528,14 @@ class TestQuota(Case):
         weeks[0]["plan"] = "pro_200"
         assert quota.history_calibration(weeks, codex, now)["api_usd_per_quota_percentage_point"] == approx(2)
 
+        # Google's $100 and $200 Ultra tiers are different plans; Google AI Ultra, named
+        # without its tier, could be either.
+        upgraded = dict(bucket, plan="ultra")
+        assert quota.history_calibration(
+            [period("2026-10-30T10:00:00Z", 40, 12.0), period("2026-10-30T15:00:00Z", 50, 100.0, plan="ultra"),
+             period("2026-10-30T20:00:00Z", 50, 50.0, plan="Google AI Ultra")],
+            upgraded, now)["api_usd_per_quota_percentage_point"] == approx(150 / 100)
+
     def test_window_without_periods_is_priced_from_a_sibling_window(self):
         def snapshot(minute, short, week, plan="plus", short_reset="2026-11-01T05:00:00Z"):
             when = f"2026-11-01T{minute // 60:02d}:{minute % 60:02d}:00Z"

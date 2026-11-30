@@ -22,6 +22,9 @@ DEFAULT_LOOKBACKS = (3600, 6 * 3600, 24 * 3600)
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
 DEFAULT_DB_PATH = STATE_DIR / "clanker-analytics" / "quota.sqlite3"
 
+# Tools on Google plans, whose tier ids name different plans.
+GOOGLE_TOOLS = {"Agy", "Gemini"}
+
 PROVIDER_TO_TOOL = {
     "anthropic": "Claude Code",
     "openai": "Codex",
@@ -703,12 +706,16 @@ def history_calibration(periods: list[dict[str, Any]], bucket: dict[str, Any],
     own = [period for period in matching if period.get("account") == account]
     candidates = own or [period for period in matching if period.get("account") in (None, "default")]
     def plan_name(value: str | None) -> str | None:
-        """The plan's family, such as pro for pro_200 or ultra for Google AI Ultra, so a
-        reading that names its tier and one that does not compare as the same plan."""
+        """The plan's family, such as pro for pro_200, so a reading that names its tier and
+        one that does not compare as the same plan. Google's Ultra tiers are different plans
+        (ultra_100 and ultra), and a Google plan named without its tier, such as Google AI
+        Ultra, could be either, so it compares as unknown."""
         if not value:
             return None
-        name = normalize_plan(value).lower().removeprefix("google ai ")
-        return re.sub(r"_\d+$", "", re.sub(r"\s*\([^)]*\)$", "", name))
+        if value.lower().startswith("google ai ") and normalize_plan(value) == value:
+            return None
+        name = normalize_plan(value).lower()
+        return name if tool in GOOGLE_TOOLS else re.sub(r"_\d+$", "", name)
 
     plan = plan_name(bucket.get("plan"))
     if plan:
