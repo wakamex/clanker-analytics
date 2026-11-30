@@ -44,6 +44,8 @@ READOUT_LAG = timedelta(hours=3)
 BOOTSTRAP_DRAWS = 1000
 # A unit is a model's own, for the single-model check, when the model spent this share of it.
 SINGLE_MODEL_SHARE = 0.97
+# A model's own units needed to price its token kinds.
+MIN_KIND_UNITS = 20
 # The share of a unit's rise that may show in the next unit, which sets how long units last.
 LAG_SHARE = 0.1
 
@@ -95,10 +97,13 @@ def reading_intervals(series: dict[str, list[tuple]]) -> list[tuple[datetime, da
 
 
 def units(intervals: list[tuple], spend: np.ndarray, threshold: float,
-          duration: timedelta = timedelta(0)) -> tuple[list[tuple[datetime, datetime, float]], np.ndarray]:
+          duration: timedelta = timedelta(0),
+          total_columns: int | None = None) -> tuple[list[tuple[datetime, datetime, float]], np.ndarray]:
     """Consecutive usable intervals merged until each unit holds at least threshold API
-    dollars of usage and lasts at least duration, with each unit's rise and each model's
-    dollars. A unit ends at an unusable interval, and one left short there is kept."""
+    dollars of usage and lasts at least duration, with each unit's rise and each column's
+    dollars. The usage is the sum of the first total_columns columns, all by default, so
+    other breakdowns of the same dollars can ride along. A unit ends at an unusable
+    interval, and one left short there is kept."""
     merged, rows = [], []
     current, dollars = None, None
     for (start, end, rise, usable), row in zip(intervals, spend):
@@ -112,7 +117,7 @@ def units(intervals: list[tuple], spend: np.ndarray, threshold: float,
             current, dollars = (current[0], end, current[2] + rise), dollars + row
         else:
             current, dollars = (start, end, rise), row.copy()
-        if dollars.sum() >= threshold and current[1] - current[0] >= duration:
+        if dollars[:total_columns].sum() >= threshold and current[1] - current[0] >= duration:
             merged.append(current)
             rows.append(dollars)
             current = None
@@ -122,14 +127,24 @@ def units(intervals: list[tuple], spend: np.ndarray, threshold: float,
     return merged, np.array(rows).reshape(len(rows), spend.shape[1])
 
 
+# The kinds of token a row's cost splits into, as the cache's api_<kind>_usd columns.
+TOKEN_KINDS = ("input", "output", "cache_read", "cache_write")
+
+
 def interval_spend(token_db: Any, tool: str,
-                   intervals: list[tuple]) -> tuple[list[str], np.ndarray]:
-    """Each model's API dollars of the tool's usage within each interval."""
+                   intervals: list[tuple]) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray,
+                                                     np.ndarray]:
+    """Each model's API dollars of the tool's usage within each interval; the same dollars by
+    token kind (TOKEN_KINDS, then any cost not split by kind); each model's cache-read
+    dollars; and each model's dollars by kind over all intervals."""
     token_db.execute("CREATE OR REPLACE TEMP TABLE rate_intervals (i INTEGER, s TIMESTAMPTZ, e TIMESTAMPTZ)")
     insert_rows(token_db, "rate_intervals", [(i, s, e) for i, (s, e, *_) in enumerate(intervals)])
     rows = token_db.execute(f"""
         SELECT r.i, coalesce(nullif(regexp_replace(t.model, '{EFFORT_SUFFIX}', ''), ''), 'unknown'),
-               sum(coalesce(t.api_cost_usd, 0))
+               sum(coalesce(t.api_cost_usd, 0)),
+               sum(coalesce(t.api_input_usd, 0)), sum(coalesce(t.api_output_usd, 0)),
+               sum(coalesce(t.api_cache_read_usd, 0)),
+               sum(coalesce(t.api_cache_write_usd, 0) + coalesce(t.api_cache_write_1h_usd, 0))
         FROM tokens t JOIN rate_intervals r
           ON try_cast(t.timestamp AS TIMESTAMPTZ) > r.s
          AND try_cast(t.timestamp AS TIMESTAMPTZ) <= r.e
@@ -137,16 +152,25 @@ def interval_spend(token_db: Any, tool: str,
         GROUP BY ALL
     """, [tool]).fetchall()
     totals: dict[str, float] = {}
-    for _, model, usd in rows:
+    for _, model, usd, *_ in rows:
         totals[model] = totals.get(model, 0.0) + usd
     overall = sum(totals.values()) or 1.0
     kept = sorted((m for m, usd in totals.items() if usd / overall >= MIN_MODEL_SHARE),
                   key=lambda m: -totals[m])
     names = kept + (["other"] if len(kept) < len(totals) else [])
     spend = np.zeros((len(intervals), len(names)))
-    for index, model, usd in rows:
-        spend[index, names.index(model if model in kept else "other")] += usd
-    return names, spend
+    kinds = np.zeros((len(intervals), len(TOKEN_KINDS) + 1))
+    reads = np.zeros((len(intervals), len(names)))
+    mix = np.zeros((len(names), len(TOKEN_KINDS) + 1))
+    for index, model, usd, *parts in rows:
+        column = names.index(model if model in kept else "other")
+        spend[index, column] += usd
+        # AOP's recorded cost without a split, or rounding, stays apart from the kinds.
+        split = [*parts, usd - sum(parts)]
+        kinds[index] += split
+        mix[column] += split
+        reads[index, column] += parts[TOKEN_KINDS.index("cache_read")]
+    return names, spend, kinds, reads, mix
 
 
 def readout_lag(intervals: list[tuple], dollars: np.ndarray) -> timedelta:
@@ -302,7 +326,7 @@ def _per_point(coefficient: float) -> float | None:
 
 def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, bucket_id: str,
                start: datetime | None, end: datetime | None, points: float = 5,
-               seed: int = 0) -> dict[str, Any]:
+               seed: int = 0, kinds: bool = False) -> dict[str, Any]:
     series = account_readings(connection, provider, bucket_id, start, end)
     tool = PROVIDER_TO_TOOL[provider]
     intervals = reading_intervals(series)
@@ -317,7 +341,8 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
     }
     if not intervals:
         return result
-    names, interval_dollars = interval_spend(token_db, tool, intervals)
+    names, interval_dollars, interval_kinds, interval_reads, model_mix = interval_spend(
+        token_db, tool, intervals)
     usable = np.array([interval[3] for interval in intervals])
     rises = np.array([interval[2] for interval in intervals])
     if not usable.any() or rises[usable].sum() <= 0:
@@ -329,7 +354,12 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
     # unit lasts long enough to keep that near LAG_SHARE.
     threshold = points * interval_dollars[usable].sum() / rises[usable].sum()
     elementary = intervals
-    intervals, spend = units(intervals, interval_dollars, threshold, lag / LAG_SHARE)
+    intervals, columns = units(
+        intervals, np.hstack([interval_dollars, interval_kinds, interval_reads]), threshold,
+        lag / LAG_SHARE, total_columns=len(names))
+    spend = columns[:, :len(names)]
+    kind_spend = columns[:, len(names):len(names) + interval_kinds.shape[1]]
+    read_spend = columns[:, len(names) + interval_kinds.shape[1]:]
     result["units"] = len(intervals)
     if len(intervals) < 20:
         return result
@@ -371,7 +401,99 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
         "unlogged_points_per_hour": drift,
         "idle_hours": idle_hours,
     })
+    if kinds:
+        result["kinds"] = kind_check(names, spend, kind_spend, read_spend, model_mix, b, rng)
     return result
+
+
+def kind_check(names: list[str], spend: np.ndarray, kind_spend: np.ndarray,
+               read_spend: np.ndarray, model_mix: np.ndarray, rise: np.ndarray,
+               rng: np.random.Generator) -> dict[str, Any]:
+    """Whether a window counts each kind of token at its list price, and whether the models'
+    prices still differ once cache reads are priced on their own.
+
+    The first fit prices each kind's list-price dollars within each model, on the units in
+    which that model spent at least SINGLE_MODEL_SHARE, so that a difference between models
+    cannot pass for one between kinds: kinds the window counts at list price share one
+    price per point. The second fits each model's dollars other than cache reads, with all
+    models' cache reads as one more term: model prices that move together here differed by
+    their share of cache reads. Each model's price is also predicted from its own mix of
+    kinds at the kind prices of the model with the most usage priced by kind: a model whose
+    fitted price matches its prediction differs from that model only by its mix."""
+    def priced(labels: list[str], a: np.ndarray) -> list[dict[str, Any]]:
+        estimate, low, high, _ = _joint_fit(a, rise, rng)
+        return [{"name": label, "api_usd": float(a[:, index].sum()),
+                 "usd_per_point": _per_point(estimate[index]),
+                 "usd_per_point_low": _per_point(high[index]),
+                 "usd_per_point_high": _per_point(low[index])}
+                for index, label in enumerate(labels)]
+
+    labels = [*TOKEN_KINDS, "not split"]
+    by_kind = {}
+    for column, name in enumerate(names):
+        own = spend[:, column] >= SINGLE_MODEL_SHARE * spend.sum(axis=1)
+        own &= spend[:, column] > 0
+        if own.sum() < MIN_KIND_UNITS:
+            continue
+        a = kind_spend[own]
+        present = [index for index in range(len(labels))
+                   if a[:, index].sum() > MIN_MODEL_SHARE * a.sum()]
+        estimate, low, high, _ = _joint_fit(a[:, present], rise[own], rng)
+        by_kind[name] = {"units": int(own.sum()), "kinds": [
+            {"name": labels[index], "api_usd": float(a[:, index].sum()),
+             "usd_per_point": _per_point(estimate[place]),
+             "usd_per_point_low": _per_point(high[place]),
+             "usd_per_point_high": _per_point(low[place])}
+            for place, index in enumerate(present)]}
+    predicted = {}
+    if by_kind:
+        reference, fit = next(iter(by_kind.items()))
+        weights = {row["name"]: 1 / row["usd_per_point"] for row in fit["kinds"] if row["usd_per_point"]}
+        for column, name in enumerate(names):
+            shares = {label: model_mix[column, index] for index, label in enumerate(labels)
+                      if label in weights}
+            total = sum(shares.values())
+            if total > 0:
+                per_dollar = sum(share / total * weights[label] for label, share in shares.items())
+                predicted[name] = 1 / per_dollar if per_dollar else None
+    reads = read_spend.sum(axis=1, keepdims=True)
+    return {
+        "by_kind": by_kind,
+        "mix_reference": next(iter(by_kind), None),
+        "mix_predicted_usd_per_point": predicted,
+        "models_without_cache_reads": priced(
+            [*names, "cache_read (all models)"], np.hstack([spend - read_spend, reads])),
+    }
+
+
+def print_kinds(check: dict[str, Any]) -> None:
+    def money(value: float | None, missing: str) -> str:
+        return f"${value:,.2f}" if value is not None else missing
+
+    sections = [(f"{model}, by token kind, in the {fit['units']} units it ran alone", fit["kinds"])
+                for model, fit in check["by_kind"].items()]
+    if not sections:
+        print(f"  by token kind: no model ran alone in {MIN_KIND_UNITS} units or more")
+    sections.append(("by model, with cache reads priced apart", check["models_without_cache_reads"]))
+    for title, rows in sections[:-1]:
+        print(f"  {title}:")
+        for row in rows:
+            print(f"    {row['name']:<26} ${row['api_usd']:>9,.0f}"
+                  f"  {money(row['usd_per_point'], 'no rise'):>10} per point"
+                  f"  (95% {money(row['usd_per_point_low'], 'no rise')} to"
+                  f" {money(row['usd_per_point_high'], 'unbounded')})")
+    if check["mix_predicted_usd_per_point"]:
+        print(f"  each model's mix of token kinds at {check['mix_reference']}'s kind prices "
+              f"(the model's own price if it differs from {check['mix_reference']} only by mix):")
+        for name, price in check["mix_predicted_usd_per_point"].items():
+            print(f"    {name:<26} {money(price, 'none'):>10} per point")
+    for title, rows in sections[-1:]:
+        print(f"  {title}:")
+        for row in rows:
+            print(f"    {row['name']:<26} ${row['api_usd']:>9,.0f}"
+                  f"  {money(row['usd_per_point'], 'no rise'):>10} per point"
+                  f"  (95% {money(row['usd_per_point_low'], 'no rise')} to"
+                  f" {money(row['usd_per_point_high'], 'unbounded')})")
 
 
 def disagrees(model: dict[str, Any]) -> bool:

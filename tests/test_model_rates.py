@@ -19,15 +19,20 @@ def _text(moment: datetime) -> str:
 
 
 class TestModelRates(Case):
-    def _pool(self):
+    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3):
         """Two accounts on one plan, each in use half of every day for three weeks, read
-        every five minutes in whole points a minute behind their usage, with each hour's
-        model mix drawn at random. Their weeks reset on different days."""
+        every five minutes in whole points a minute behind their usage. Each mix_minutes
+        runs a random mix of the two models, or Opus alone with probability opus_alone.
+        Their weeks reset on different days. Each request's cost is output, in a share drawn
+        for the stretch, and cache reads; the limit counts a dollar of cache reads as
+        read_weight dollars of output."""
         rng = np.random.default_rng(1)
         quota = connect(self.tmp_path / "quota.sqlite3")
         tokens = duckdb.connect()
         tokens.execute("CREATE TABLE tokens (tool VARCHAR, model VARCHAR, timestamp VARCHAR, "
-                       "api_cost_usd DOUBLE)")
+                       "api_cost_usd DOUBLE, api_input_usd DOUBLE, api_output_usd DOUBLE, "
+                       "api_cache_read_usd DOUBLE, api_cache_write_usd DOUBLE, "
+                       "api_cache_write_1h_usd DOUBLE)")
         used = {"a": 0.0, "b": 0.0}
         resets = {"a": START + timedelta(days=7), "b": START + timedelta(days=10)}
         requests, samples = [], []
@@ -40,14 +45,20 @@ class TestModelRates(Case):
             # Readings show the points of usage up to a minute before.
             for name in used:
                 samples.append((name, _text(now), math.floor(used[name]), _text(resets[name])))
-            if minute % 60 == 0:
-                # Each hour runs its own mix of the two models.
+            if minute % mix_minutes == 0:
+                # Each stretch runs its own mix of the two models.
                 mix = {model: rng.uniform(0, 1) for model in PRICES}
+                # The stretch's share of output, so that a unit's kinds vary between units.
+                output_share = rng.uniform(0.05, 0.6)
+                if rng.random() < opus_alone:
+                    mix["claude-sonnet-5-5"] = 0.0
             for model, price in PRICES.items():
-                if rng.random() < 0.6:
+                if mix[model] and rng.random() < 0.6:
                     usd = 3 * rng.exponential(mix[model])
-                    requests.append(("Claude Code", model, _text(now + timedelta(minutes=1)), usd))
-                    used[account] += usd / price
+                    output = usd * output_share
+                    requests.append(("Claude Code", model, _text(now + timedelta(minutes=1)), usd,
+                                     0.0, output, usd - output, 0.0, 0.0))
+                    used[account] += (output + read_weight * (usd - output)) / price
         quota.executemany("""
             INSERT INTO quota_samples (provider, account_key, bucket_id, bucket_label, scope_type,
                 scope_id, window_kind, window_seconds, effective_at, collected_at, used_pct,
@@ -69,6 +80,20 @@ class TestModelRates(Case):
             assert abs(prices[model]["usd_per_point"] / price - 1) < 0.1, prices[model]
             assert prices[model]["usd_per_point_low"] <= price <= prices[model]["usd_per_point_high"]
         assert result["accounts"] == {"a": ["max_20x"], "b": ["max_20x"]}
+
+    def test_prices_token_kinds_within_a_model_and_tells_mix_from_model(self):
+        # Cache reads count half as much per dollar as output.
+        quota, tokens = self._pool(read_weight=0.5, mix_minutes=360, opus_alone=0.6)
+
+        check = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None, points=2,
+                                       kinds=True)["kinds"]
+
+        opus = {row["name"]: row for row in check["by_kind"]["claude-opus-5-5"]["kinds"]}
+        for kind, price in (("output", 40), ("cache_read", 80)):
+            assert opus[kind]["usd_per_point_low"] <= price <= opus[kind]["usd_per_point_high"]
+        assert opus["cache_read"]["usd_per_point"] > opus["output"]["usd_per_point"]
+        # Sonnet's mix at Opus's kind prices predicts an Opus-like price, far from its own.
+        assert check["mix_predicted_usd_per_point"]["claude-sonnet-5-5"] > 40
 
     def test_units_are_cut_by_usage_and_stop_at_an_unusable_interval(self):
         at = [START + timedelta(hours=hour) for hour in range(6)]
