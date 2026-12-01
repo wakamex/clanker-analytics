@@ -76,7 +76,7 @@ def plans_for(args: argparse.Namespace) -> dict[str, tuple[str, float]]:
 CACHE_DIR = Path.home() / ".cache" / "clanker-analytics"
 CACHE_FILE = CACHE_DIR / "tokens.parquet"
 CACHE_META_FILE = CACHE_DIR / "tokens-meta.json"
-CACHE_SCHEMA_VERSION = 32
+CACHE_SCHEMA_VERSION = 33
 
 AGY_METADATA_TOOL = "Agy metadata"
 # AOP 0.3.0 and later copies every result it writes here as <run_id>.json, so a run's
@@ -485,15 +485,20 @@ token_entries AS (
                 r.payload_json, '$.rate_limits.secondary.window_minutes') as INTEGER) = 10080
             THEN json_extract_string(r.payload_json, '$.rate_limits.plan_type')
         END as quota_plan,
-        -- A request made while a window of the plan is full is paid with credits.
+        -- A request made while a window of the plan is full, on an account with credits, is
+        -- paid with credits; without credits such a request is refused.
         CASE
-            WHEN greatest(
+            WHEN (greatest(
                     coalesce(try_cast(json_extract_string(
                         r.payload_json, '$.rate_limits.primary.used_percent') as DOUBLE), 0),
                     coalesce(try_cast(json_extract_string(
                         r.payload_json, '$.rate_limits.secondary.used_percent') as DOUBLE), 0)) >= 100
-              OR json_extract_string(r.payload_json, '$.rate_limits.rate_limit_reached_type')
-                 IS NOT NULL
+                  OR json_extract_string(r.payload_json, '$.rate_limits.rate_limit_reached_type')
+                     IS NOT NULL)
+             AND (coalesce(try_cast(json_extract_string(
+                      r.payload_json, '$.rate_limits.credits.has_credits') as BOOLEAN), false)
+                  OR coalesce(try_cast(json_extract_string(
+                      r.payload_json, '$.rate_limits.credits.unlimited') as BOOLEAN), false))
             THEN 'credits'
         END as billing,
         LAG(try_cast(json_extract_string(
