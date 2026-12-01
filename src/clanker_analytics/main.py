@@ -25,7 +25,7 @@ import duckdb
 
 from clanker_analytics.rows import insert_rows
 from clanker_analytics.pricing import (
-    cache_pricing_key, configured_plans, normalize_plan, plan_choice, plan_price, price_tokens,
+    COST_PARTS, PROMPT_BOUNDS, cache_pricing_key, configured_plans, normalize_plan, plan_choice, plan_price, price_tokens,
     pricing_basis,
     refresh_prices,
 )
@@ -1098,6 +1098,28 @@ WHERE t.total_tokens > 0
 AOP_USAGE_SCHEMA = "aop-token-usage-v3"
 
 
+def _limit_reached(report: str) -> str:
+    """SQL for whether a Codex limit report in AOP's facts shows a window full or a limit
+    reached, or NULL without a report."""
+    return f"""CASE WHEN {report} IS NOT NULL AND json_type({report}) = 'OBJECT' THEN
+            greatest(coalesce(try_cast(json_extract_string({report}, '$.primary.used_percent') as DOUBLE), 0),
+                     coalesce(try_cast(json_extract_string({report}, '$.secondary.used_percent') as DOUBLE), 0))
+                >= 100
+            OR json_extract_string({report}, '$.rate_limit_reached_type') IS NOT NULL END"""
+
+
+def _limit_credits(report: str) -> str:
+    """SQL for whether a Codex limit report in AOP's facts shows credits available."""
+    return f"""CASE WHEN {report} IS NOT NULL AND json_type({report}) = 'OBJECT' THEN
+            coalesce(try_cast(json_extract_string({report}, '$.has_credits') as BOOLEAN), false)
+            OR coalesce(try_cast(json_extract_string({report}, '$.unlimited_credits') as BOOLEAN), false)
+            END"""
+
+
+def _epoch_ms_timestamp(ms: str) -> str:
+    return f"strftime(timezone('UTC', to_timestamp({ms} / 1000.0)), '%Y-%m-%dT%H:%M:%S.%gZ')"
+
+
 def _aop_part(column: str, past: str) -> str:
     """SQL for one part of an AOP run's tokens: credits says which part."""
     return f"""CASE
@@ -1164,6 +1186,7 @@ stored AS (
         -- One entry per model request of a Codex run: its time, its own tokens and the limit
         -- report that followed it, recorded since AOP 8841868.
         coalesce(json_extract(result_json, '$.billing.quota.request_facts[*]'), []) as facts,
+        json_extract(result_json, '$.billing.quota.limits_before_first') as limits_before_first,
         -- The directory that owns the run's .aop, the project when the result names no
         -- project_dir.
         regexp_extract(json_extract_string(result_json, '$.state_root'),
@@ -1207,7 +1230,12 @@ tokens AS (
             {_aop_part("cache_write_1h", "past_cache_write")} as cache_write_1h),
         uncached_input + cached_input + cache_write_input + processed_output as run_total,
         NULL::BOOLEAN as limit_reached,
-        NULL::BOOLEAN as limit_has_credits
+        NULL::BOOLEAN as limit_has_credits,
+        false as reading_only,
+        -- A run split in two counts as one invocation, on its plan part when it has one.
+        CASE WHEN credits THEN billing_route = 'provider-credits'
+                               OR normalized_input + processed_output <= past_input + past_output
+             ELSE billing_route IS DISTINCT FROM 'provider-credits' END as counts_turn
     FROM whole, (VALUES (false), (true)) part(credits)
     WHERE len(facts) = 0
 ),
@@ -1217,13 +1245,16 @@ fact_rows AS (
            try_cast(json_extract_string(fact, '$.tokens.cache_write_input_tokens') as BIGINT)
                as f_write,
            try_cast(json_extract_string(fact, '$.tokens.output_tokens') as BIGINT) as f_output,
-           json_extract(fact, '$.limits_after') as limits
+           try_cast(json_extract_string(fact, '$.at_ms') as BIGINT) as f_at,
+           {_limit_reached("json_extract(fact, '$.limits_after')")} as own_reached,
+           {_limit_credits("json_extract(fact, '$.limits_after')")} as own_credits
     FROM (SELECT *, unnest(facts) as fact FROM whole WHERE len(facts) > 0)
 ),
 requests AS (
     -- A run with per-request facts as one row per request, at the request's own time, with
     -- the limit state that followed it; _mark_codex_credits applies the billing rule to
-    -- these rows with every session's. The run's recorded cost is split by tokens.
+    -- these rows with every session's. A request with no report after it takes the run's
+    -- latest earlier one. The run's recorded cost is split by price in price_tokens.
     SELECT
         * REPLACE (
             greatest(coalesce(f_input, 0) - coalesce(f_cached, 0) - coalesce(f_write, 0), 0)
@@ -1232,25 +1263,41 @@ requests AS (
             coalesce(f_write, 0) as cache_write_input,
             coalesce(f_output, 0) as processed_output,
             0 as cache_write_1h,
-            strftime(timezone('UTC', to_timestamp(
-                try_cast(json_extract_string(fact, '$.at_ms') as BIGINT) / 1000.0)),
-                '%Y-%m-%dT%H:%M:%S.%gZ') as timestamp),
+            {_epoch_ms_timestamp("f_at")} as timestamp),
         false as credits,
+        false as reading_only,
+        true as counts_turn,
         sum(coalesce(f_input, 0) + coalesce(f_output, 0)) OVER (PARTITION BY filename) as run_total,
-        CASE WHEN limits IS NOT NULL AND json_type(limits) = 'OBJECT' THEN
-            greatest(coalesce(try_cast(json_extract_string(limits, '$.primary.used_percent') as DOUBLE), 0),
-                     coalesce(try_cast(json_extract_string(limits, '$.secondary.used_percent') as DOUBLE), 0))
-                >= 100
-            OR json_extract_string(limits, '$.rate_limit_reached_type') IS NOT NULL
-        END as limit_reached,
-        CASE WHEN limits IS NOT NULL AND json_type(limits) = 'OBJECT' THEN
-            coalesce(try_cast(json_extract_string(limits, '$.has_credits') as BOOLEAN), false)
-            OR coalesce(try_cast(json_extract_string(limits, '$.unlimited_credits') as BOOLEAN), false)
-        END as limit_has_credits
+        coalesce(own_reached, last_value(own_reached IGNORE NULLS) OVER earlier,
+                 {_limit_reached("limits_before_first")}) as limit_reached,
+        coalesce(own_credits, last_value(own_credits IGNORE NULLS) OVER earlier,
+                 {_limit_credits("limits_before_first")}) as limit_has_credits
     FROM fact_rows
+    WINDOW earlier AS (PARTITION BY filename ORDER BY f_at
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING)
+),
+first_readings AS (
+    -- The limit report Codex sent before a run's first request, as a reading without usage,
+    -- so the first request is judged against it.
+    SELECT
+        * REPLACE (0 as uncached_input, 0 as cached_input, 0 as cache_write_input,
+                   0 as processed_output, 0 as cache_write_1h,
+                   {_epoch_ms_timestamp("try_cast(json_extract_string(limits_before_first, '$.at_ms') as BIGINT)")}
+                       as timestamp),
+        false as credits,
+        true as reading_only,
+        false as counts_turn,
+        1 as run_total,
+        {_limit_reached("limits_before_first")} as limit_reached,
+        {_limit_credits("limits_before_first")} as limit_has_credits
+    FROM whole
+    WHERE len(facts) > 0 AND {_limit_reached("limits_before_first")} IS NOT NULL
 ),
 pieces AS (
-    SELECT * EXCLUDE (fact, f_input, f_cached, f_write, f_output, limits) FROM requests
+    SELECT * EXCLUDE (fact, f_input, f_cached, f_write, f_output, f_at, own_reached, own_credits)
+    FROM requests
+    UNION ALL BY NAME
+    SELECT * FROM first_readings
     UNION ALL BY NAME
     SELECT * FROM tokens
 )
@@ -1283,7 +1330,7 @@ SELECT
     coalesce(project_dir, owner_path) || '/.aop/worktrees/' || coalesce(nullif(task, ''), run_id)
         as project_path,
     'exact' as token_count_type,
-    1 as turn_count,
+    CASE WHEN counts_turn THEN 1 ELSE 0 END as turn_count,
     NULL::BIGINT as retained_tokens,
     'aop' as source_kind,
     cost_usd * (uncached_input + cached_input + cache_write_input + processed_output)
@@ -1302,7 +1349,7 @@ SELECT
 FROM pieces
 WHERE timestamp IS NOT NULL
   AND run_id IS NOT NULL
-  AND uncached_input + cached_input + cache_write_input + processed_output > 0
+  AND (uncached_input + cached_input + cache_write_input + processed_output > 0 OR reading_only)
 """
 
 
@@ -2327,8 +2374,8 @@ def _rebuild_tokens(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapsh
     _drop_moved_codex_logs(db, files, timer)
     _count_claude_messages_once(db, timer)
     _name_claude_projects(db, timer)
-    _mark_codex_credits(db, timer)
     _deduplicate_aop(db, timer)
+    _mark_codex_credits(db, timer)
     with timer.span("price rows"):
         price_tokens(db, all_rows=True)
     return unmigrated
@@ -2800,8 +2847,8 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
         _drop_moved_codex_logs(db, {path: files[path] for path in changed}, timer)
         _count_claude_messages_once(db, timer)
         _name_claude_projects(db, timer)
-        _mark_codex_credits(db, timer)
         _deduplicate_aop(db, timer)
+        _mark_codex_credits(db, timer)
         with timer.span("price rows"):
             price_tokens(db, all_rows=reprice)
         _write_cache(
@@ -2938,8 +2985,12 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
     with timer.span("load tokens"):
         load_tokens(db, args.refresh, timer)
     if args.prices == "current":
-        # Reprice every request from today's price list; the on-disk cache keeps both.
-        db.execute("UPDATE tokens SET api_cost_usd = current_api_cost_usd")
+        # Reprice every request from today's price list; the on-disk cache keeps both. The
+        # parts by token kind follow, scaled by the same ratio, so they still add up.
+        scale = "current_api_cost_usd / nullif(api_cost_usd, 0)"
+        db.execute(f"""UPDATE tokens SET
+            {", ".join(f"api_{part}_usd = api_{part}_usd * {scale}" for part in (*COST_PARTS, *PROMPT_BOUNDS))},
+            api_cost_usd = current_api_cost_usd""")
     basis = f"{pricing_basis()}, {PRICE_BASES[args.prices]}"
 
     if args.command == "pace":

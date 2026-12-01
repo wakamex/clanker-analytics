@@ -1016,7 +1016,10 @@ class TestQuota(Case):
             ],
         )
 
-        before, after = build_quota_history(db, "cost_usd", "test-rate-card")["periods"]
+        history = build_quota_history(db, "cost_usd", "test-rate-card")
+        before, after = history["periods"]
+        # The value report takes the week's latest segment, after the reset.
+        assert build_value_report(history, {})["tools"][0]["used_pct"] == 20
 
         assert (before["manual_resets_before"], before["used_pct"], before["api_equivalent_cost_usd"]) == (0, 100, 50)
         assert (after["manual_resets_before"], after["used_pct"], after["api_equivalent_cost_usd"]) == (1, 20, 20)

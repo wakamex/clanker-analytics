@@ -280,26 +280,35 @@ def build_throughput(db: duckdb.DuckDBPyConnection, since: datetime,
     """Output tokens per second by UTC day, with how many transcripts produced them at once.
 
     Each transcript, a main conversation or a subagent, counts as one stream while it
-    makes requests within an hour. AOP runs are recorded as one summary at completion, so
-    they are counted as finished runs rather than streams.
+    makes requests within an hour. AOP runs are counted as runs rather than streams: most
+    are recorded as one summary at completion, and a run recorded request by request, which
+    can span hours, counts once for each day it made requests.
     """
     now = now or datetime.now(timezone.utc)
     db.execute(f"""
         CREATE OR REPLACE TEMP VIEW hourly AS
         SELECT date_trunc('hour', timezone('UTC', ts)) AS hour, sum(output_tokens) AS output,
                count(DISTINCT source_file) FILTER (WHERE source_kind = 'native') AS streams,
-               count(DISTINCT source_file) FILTER (WHERE source_kind = 'aop') AS aop_runs,
                sum(output_tokens) FILTER (WHERE execution_type = 'subagent') AS subagent_output
         FROM (SELECT *, try_cast(timestamp AS TIMESTAMPTZ) AS ts FROM tokens)
         WHERE ts >= '{since.isoformat()}' AND ts < '{now.isoformat()}'
         GROUP BY 1
     """)
     days = []
-    for day, output, subagent, busiest, active, median_streams, peak, aop_runs in db.execute("""
-        SELECT date_trunc('day', hour)::DATE, sum(output), coalesce(sum(subagent_output), 0),
+    for day, output, subagent, busiest, active, median_streams, peak, aop_runs in db.execute(f"""
+        WITH runs AS (
+            SELECT date_trunc('day', timezone('UTC', ts))::DATE AS day,
+                   count(DISTINCT source_file) AS aop_runs
+            FROM (SELECT *, try_cast(timestamp AS TIMESTAMPTZ) AS ts FROM tokens)
+            WHERE source_kind = 'aop' AND ts >= '{since.isoformat()}' AND ts < '{now.isoformat()}'
+            GROUP BY 1
+        )
+        SELECT date_trunc('day', hour)::DATE AS day, sum(output), coalesce(sum(subagent_output), 0),
                max(output), count(*) FILTER (WHERE output > 0),
-               median(streams) FILTER (WHERE output > 0), max(streams), sum(aop_runs)
-        FROM hourly GROUP BY 1 ORDER BY 1
+               median(streams) FILTER (WHERE output > 0), max(streams),
+               coalesce(any_value(runs.aop_runs), 0)
+        FROM hourly LEFT JOIN runs ON runs.day = date_trunc('day', hourly.hour)::DATE
+        GROUP BY 1 ORDER BY 1
     """).fetchall():
         start = max(datetime(day.year, day.month, day.day, tzinfo=timezone.utc), since)
         end = min(datetime(day.year, day.month, day.day, tzinfo=timezone.utc) + timedelta(days=1), now)

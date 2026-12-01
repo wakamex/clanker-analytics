@@ -1196,6 +1196,14 @@ def assign_claude_accounts(connection: sqlite3.Connection) -> int:
     return changed
 
 
+def _period_order(period: dict[str, Any]) -> tuple:
+    """A period's place in time: its reset time to five minutes, since sessions report it
+    a few seconds apart, then its segment after manual resets, then its tool."""
+    resets = _parse_time(period["resets_at"])
+    return (round(resets.timestamp() / 300) if resets else 0,
+            period.get("manual_resets_before", 0), period["tool"])
+
+
 def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
                         quota_connection: sqlite3.Connection | None = None) -> dict[str, Any]:
     """Audit every fixed quota period observed in local logs or recorded snapshots.
@@ -1368,7 +1376,9 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             "limit_id": row["quota_limit_id"],
             "account": row["account"],
             "plan": row["plan"],
-            "used_pct": float(row["last_used_pct"]),
+            # Readings only rise until a reset, which starts a new segment, so a lower later
+            # reading is a stale one from another session.
+            "used_pct": float(row["max_used_pct"]),
             "max_used_pct": float(row["max_used_pct"]),
             "observation_count": row["observation_count"],
             "input_tokens": 0,
@@ -1403,7 +1413,7 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
                 "pricing": pricing,
             })
 
-    periods = sorted(grouped.values(), key=lambda item: (item["resets_at"], item["tool"]))
+    periods = sorted(grouped.values(), key=_period_order)
     previous_by_limit: dict[tuple[str, str, int], float] = {}
     for period in periods:
         used_pct = period["used_pct"]
@@ -1470,8 +1480,10 @@ def print_quota_history(report: dict[str, Any]) -> None:
         estimate = period["full_quota_api_equivalent_cost_estimate_usd"]
         change = period["change_from_previous_estimate_pct"]
         cache = period["cached_input_pct"]
+        resets = period.get("manual_resets_before", 0)
         rows.append([
-            period["resets_at"][:16].replace("T", " "),
+            period["resets_at"][:16].replace("T", " ")
+            + (f" after reset {resets}" if resets else ""),
             period["tool"],
             period["limit_id"],
             format_duration(period["window_minutes"] * 60),
@@ -1526,7 +1538,7 @@ def build_value_report(history: dict[str, Any], plans: dict[str, tuple[str, floa
             continue
         key = (period["tool"], period.get("account") or "default")
         current = latest.get(key)
-        rank = (period["resets_at"], period["used_pct"])
+        rank = (*_period_order(period)[:2], period["used_pct"])
         if current is None or rank > current["rank"]:
             latest[key] = {"rank": rank, "period": period}
 

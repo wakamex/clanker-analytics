@@ -452,7 +452,9 @@ def kind_check(names: list[str], spend: np.ndarray, kind_spend: np.ndarray,
     predicted = {}
     if by_kind:
         reference, fit = next(iter(by_kind.items()))
-        weights = {row["name"]: 1 / row["usd_per_point"] for row in fit["kinds"] if row["usd_per_point"]}
+        # A kind the fit found no rise from moves the window by nothing: weight zero.
+        weights = {row["name"]: 1 / row["usd_per_point"] if row["usd_per_point"] else 0.0
+                   for row in fit["kinds"]}
         for column, name in enumerate(names):
             shares = {label: model_mix[column, index] for index, label in enumerate(labels)
                       if label in weights}

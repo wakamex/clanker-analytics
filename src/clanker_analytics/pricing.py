@@ -210,9 +210,19 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
         """)
     # An AOP run's recorded cost prices each of its model calls at that call's own model,
     # which a result's total usage under one model cannot reproduce, so it is the run's
-    # cost. Its parts and its cost at today's prices are model-prices' own, scaled to it.
-    scale = "cost_usd / api_cost_usd"
+    # cost. A run read as several rows, such as one per request, splits it among them by
+    # their model-prices cost, so a cached token stays cheaper than an output token: each
+    # row's cost, parts and cost at today's prices are model-prices' own, scaled by the
+    # run's recorded cost over its model-prices cost.
     recorded = "source_kind = 'aop' AND cost_usd IS NOT NULL"
+    db.execute(f"""
+        CREATE OR REPLACE TEMP TABLE aop_run_scale AS
+        SELECT source_file, sum(cost_usd) / nullif(sum(api_cost_usd), 0) AS run_scale
+        FROM tokens WHERE {recorded} AND {selected}
+        GROUP BY source_file
+    """)
+    scale = ("(SELECT run_scale FROM aop_run_scale s "
+             "WHERE s.source_file IS NOT DISTINCT FROM tokens.source_file)")
     db.execute(f"""
         UPDATE tokens SET
             pricing = CASE
@@ -222,9 +232,13 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
                 WHEN api_cost_usd IS NOT NULL THEN 'model-prices'
                 ELSE 'unpriced'
             END,
-            api_cost_usd = CASE WHEN {recorded} THEN cost_usd ELSE api_cost_usd END,
+            api_cost_usd = CASE
+                WHEN {recorded} AND api_cost_usd > 0 THEN coalesce(api_cost_usd * {scale}, cost_usd)
+                WHEN {recorded} THEN cost_usd
+                ELSE api_cost_usd END,
             current_api_cost_usd = CASE
-                WHEN {recorded} AND api_cost_usd > 0 THEN current_api_cost_usd * {scale}
+                WHEN {recorded} AND api_cost_usd > 0
+                    THEN coalesce(current_api_cost_usd * {scale}, cost_usd)
                 WHEN {recorded} THEN cost_usd
                 ELSE current_api_cost_usd END,
             estimated_from = CASE WHEN {recorded} THEN NULL ELSE estimated_from END,

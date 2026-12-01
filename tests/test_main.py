@@ -449,6 +449,68 @@ class TestSourceLoaders(Case):
             ("2026-11-30T00:53:23.000Z", 70, 30, 1.0, "credits"),
         ]
 
+    def test_aop_request_facts_use_the_report_before_the_first_request_and_fill_gaps(self):
+        path = self.tmp_path / "gaps" / ".aop" / "runs" / "gaps" / "result.json"
+        _write_aop_result(path, run_id="gaps", session_id="gaps", model="gpt-6-luna",
+                          input_tokens=200, cached_input_tokens=60, output_tokens=20,
+                          reasoning_output_tokens=0, cost_usd=1.0, billing_route="subscription")
+        result = json.loads(path.read_text())
+
+        def report(second, weekly):
+            return {"at_ms": 1796000000000 + second * 1000,
+                    "primary": {"used_percent": 40.0, "window_minutes": 300, "resets_at": 1796010000},
+                    "secondary": {"used_percent": weekly, "window_minutes": 10080,
+                                  "resets_at": 1796300000},
+                    "rate_limit_reached_type": None, "has_credits": True, "unlimited_credits": False}
+
+        def fact(second, after):
+            return {"at_ms": 1796000000000 + second * 1000, "limits_after": after,
+                    "tokens": {"input_tokens": 100, "cached_input_tokens": 30,
+                               "cache_write_input_tokens": 0, "output_tokens": 10,
+                               "reasoning_output_tokens": 0}}
+
+        # The run starts at 99%, its first request fills the week, and its second request has
+        # no report after it.
+        result["billing"]["quota"] = {"limits_before_first": report(0, 99.0),
+                                      "request_facts": [fact(1, report(1, 100.0)), fact(2, None)]}
+        path.write_text(json.dumps(result))
+        db = duckdb.connect()
+        db.execute("CREATE TABLE tokens AS " + main_mod._aop_sql(main_mod._sql_file_list([path.as_posix()])))
+
+        main_mod._mark_codex_credits(db, main_mod.DebugTimer(False))
+
+        assert db.sql("SELECT right(timestamp, 10), total_tokens, turn_count, billing "
+                      "FROM tokens ORDER BY timestamp").fetchall() == [
+            ("53:20.000Z", 0, 0, None), ("53:21.000Z", 110, 1, None), ("53:22.000Z", 110, 1, "credits")]
+
+    def test_an_aop_runs_recorded_cost_is_split_among_its_rows_by_price(self):
+        path = self.tmp_path / "split" / ".aop" / "runs" / "split" / "result.json"
+        _write_aop_result(path, run_id="split", session_id="split", provider="codex",
+                          model="gpt-6-luna", input_tokens=2000, cached_input_tokens=900,
+                          output_tokens=100, reasoning_output_tokens=0, cost_usd=0.5,
+                          billing_route="subscription")
+        result = json.loads(path.read_text())
+        result["started_at"] = "2026-11-20T12:00:00+00:00"
+        result["billing"]["quota"] = {"limits_before_first": None, "request_facts": [
+            # A request of cached input, then one of output.
+            {"at_ms": 1795000000000, "limits_after": None,
+             "tokens": {"input_tokens": 1000, "cached_input_tokens": 900,
+                        "cache_write_input_tokens": 0, "output_tokens": 0}},
+            {"at_ms": 1795000001000, "limits_after": None,
+             "tokens": {"input_tokens": 1000, "cached_input_tokens": 0,
+                        "cache_write_input_tokens": 0, "output_tokens": 100}}]}
+        path.write_text(json.dumps(result))
+        db = duckdb.connect()
+        db.execute(f"CREATE TABLE tokens ({main_mod.TOKEN_SCHEMA})")
+        db.execute("INSERT INTO tokens BY NAME " + main_mod._aop_sql(main_mod._sql_file_list([path.as_posix()])))
+
+        price_tokens(db, all_rows=True)
+
+        costs = [cost for (cost,) in db.sql("SELECT api_cost_usd FROM tokens ORDER BY timestamp").fetchall()]
+        assert sum(costs) == approx(0.5)
+        # The cached request costs far less than the output one, as at model-prices' rates.
+        assert costs[0] < costs[1] / 3
+
     def test_aop_run_is_split_into_its_plan_and_credit_paid_parts(self):
         results = []
         for run, route, past in (
@@ -464,15 +526,16 @@ class TestSourceLoaders(Case):
 
         rows = duckdb.sql(f"""
             SELECT session, billing, input_tokens, cache_read_tokens, output_tokens,
-                   round(cost_usd, 3)
+                   round(cost_usd, 3), turn_count
             FROM ({main_mod._aop_sql(main_mod._sql_file_list(results))})
             ORDER BY session, billing NULLS FIRST""").fetchall()
 
         assert rows == [
-            ("credits", "credits", 70, 30, 10, 1.1),
-            ("partial", None, 40, 20, 6, 0.66),
-            ("partial", "credits", 30, 10, 4, 0.44),
-            ("plan", None, 70, 30, 10, 1.1),
+            ("credits", "credits", 70, 30, 10, 1.1, 1),
+            # The split run counts as one invocation, on its plan part.
+            ("partial", None, 40, 20, 6, 0.66, 1),
+            ("partial", "credits", 30, 10, 4, 0.44, 0),
+            ("plan", None, 70, 30, 10, 1.1, 1),
         ]
 
     def test_claude_includes_subagents_but_not_compaction_duplicates(self):
