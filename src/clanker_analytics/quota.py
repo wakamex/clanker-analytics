@@ -1241,9 +1241,9 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             -- A manual reset, such as a banked reset, empties a window without moving its
             -- reset time: a reading far below the one before it in the same period, with
             -- the next reading low too. A stale reading logged by a parallel session is
-            -- followed by one back at the earlier level, so it starts no segment.
+            -- followed by one back at the earlier level, or by none, so it starts no segment.
             SELECT *, CASE WHEN used_pct <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
-                            AND coalesce(lead(used_pct) OVER period, used_pct)
+                            AND lead(used_pct) OVER period
                                 <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
                 THEN 1 ELSE 0 END as reset_here
             FROM canonical

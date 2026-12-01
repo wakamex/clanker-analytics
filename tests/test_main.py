@@ -85,6 +85,7 @@ def _write_aop_result(
     accounting_status: str = "complete",
     state_root: Path | None = None,
     billing_route: str | None = None,
+    usage_past_limit: dict | None = None,
 ) -> None:
     """Write a result, by default in the run directory layout, whose .aop is its state root."""
     if state_root is None:
@@ -139,6 +140,8 @@ def _write_aop_result(
     result["accounting_status"] = accounting_status
     if billing_route:
         result["billing"] = {"route": billing_route, "credential_source": "chatgpt-oauth"}
+        if usage_past_limit:
+            result["billing"]["quota"] = {"usage_past_limit": usage_past_limit}
     path.write_text(json.dumps(result))
 
 
@@ -358,53 +361,83 @@ class TestSourceLoaders(Case):
 
         assert len(result) == 1
         assert result[0][18] == "2026-08-13T05:00:12.000Z"
-        assert result[0][20:] == (41.0, 1787200000, 10080, "codex", "pro", None)
+        assert result[0][20:] == (41.0, 1787200000, 10080, "codex", "pro", False, False)
 
-    def test_codex_request_after_a_full_window_with_credits_is_billed_to_credits(self):
-        path = self.tmp_path / "rollout-019ffa59-948d-72f0-bc73-2e1b6b4880ce.jsonl"
+    def test_codex_request_past_a_reached_limit_with_credits_is_billed_to_credits(self):
+        def session(name, events):
+            path = self.tmp_path / f"rollout-019ffa59-948d-72f0-bc73-2e1b6b48{name}.jsonl"
+            rows = [{"timestamp": "2026-12-01T05:00:00.000Z", "type": "turn_context",
+                     "payload": {"model": "gpt-6-luna"}}]
+            for minute, primary, secondary, *rest in events:
+                reached = rest[0] if rest else None
+                has_credits = rest[1] if len(rest) > 1 else True
+                rows.append({"timestamp": f"2026-12-01T05:{minute:02d}:00.000Z", "type": "event_msg",
+                             "payload": {"type": "token_count",
+                                         "info": {"total_token_usage": {"total_tokens": 100 * minute},
+                                                  "last_token_usage": {"total_tokens": 100,
+                                                                       "input_tokens": 90,
+                                                                       "output_tokens": 10}},
+                                         "rate_limits": {
+                                             "limit_id": "codex", "plan_type": "plus",
+                                             "primary": {"used_percent": primary, "window_minutes": 300,
+                                                         "resets_at": 1796000000},
+                                             "secondary": {"used_percent": secondary,
+                                                           "window_minutes": 10080,
+                                                           "resets_at": 1796300000},
+                                             "credits": {"has_credits": has_credits,
+                                                         "unlimited": False, "balance": "56900.28"},
+                                             "rate_limit_reached_type": reached}}})
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            return path.as_posix()
 
-        def event(second, primary, secondary, reached=None, has_credits=True):
-            return {"timestamp": f"2026-12-01T05:00:{second:02d}.000Z", "type": "event_msg",
-                    "payload": {"type": "token_count",
-                                "info": {"total_token_usage": {"total_tokens": 100 * second},
-                                         "last_token_usage": {"total_tokens": 100, "input_tokens": 90,
-                                                              "output_tokens": 10}},
-                                "rate_limits": {
-                                    "limit_id": "codex", "plan_type": "plus",
-                                    "primary": {"used_percent": primary, "window_minutes": 300,
-                                                "resets_at": 1796000000},
-                                    "secondary": {"used_percent": secondary, "window_minutes": 10080,
-                                                  "resets_at": 1796300000},
-                                    "credits": {"has_credits": has_credits, "unlimited": False,
-                                                "balance": "56900.28"},
-                                    "rate_limit_reached_type": reached}}}
+        paths = [
+            # Session a fills the weekly window at minute 2; session b's first request after
+            # that is paid with credits though its own previous reading was under the limit.
+            session("aaaa", [(1, 40.0, 99.0), (2, 40.0, 100.0), (4, 40.0, 100.0),
+                             (6, 40.0, 60.0, "primary"),
+                             # The week resets: the next request is the plan's again.
+                             (8, 40.0, 5.0),
+                             # Without credits, a request past a limit is refused, not paid.
+                             (10, 100.0, 10.0, None, False), (11, 100.0, 10.0, None, False)]),
+            session("bbbb", [(0, 40.0, 98.0), (3, 40.0, 100.0)]),
+        ]
+        db = duckdb.connect()
+        db.execute("CREATE TABLE tokens AS " + main_mod._codex_sql(main_mod._sql_file_list(paths)))
+        db.execute("ALTER TABLE tokens ADD COLUMN billing VARCHAR")
 
-        rows = [{"timestamp": "2026-12-01T05:00:00.000Z", "type": "turn_context",
-                 "payload": {"model": "gpt-6-luna"}},
-                # Each request is judged by the limits reported before it. The one that
-                # fills the weekly window is the plan's; those after it are credits.
-                event(1, 40.0, 99.0), event(2, 40.0, 100.0), event(3, 40.0, 100.0),
-                event(4, 40.0, 60.0, reached="primary"), event(5, 40.0, 60.0),
-                # Without credits, a request past a limit is refused, not paid with credits.
-                event(6, 100.0, 60.0, has_credits=False), event(7, 40.0, 60.0, has_credits=False)]
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        main_mod._mark_codex_credits(db, main_mod.DebugTimer(False))
 
-        relation = duckdb.sql(main_mod._codex_sql(main_mod._sql_literal(path.as_posix())))
-        billing = [row[-1] for row in sorted(relation.fetchall(), key=lambda row: row[18])]
+        billing = db.sql("SELECT right(timestamp, 10), billing FROM tokens ORDER BY timestamp").fetchall()
+        assert billing == [
+            ("00:00.000Z", None), ("01:00.000Z", None), ("02:00.000Z", None),
+            ("03:00.000Z", "credits"), ("04:00.000Z", "credits"), ("06:00.000Z", "credits"),
+            ("08:00.000Z", None), ("10:00.000Z", None), ("11:00.000Z", None)]
 
-        assert billing == [None, None, "credits", "credits", "credits", None, None]
-
-    def test_aop_run_its_provider_billed_to_credits_is_marked(self):
+    def test_aop_run_is_split_into_its_plan_and_credit_paid_parts(self):
         results = []
-        for run, route in (("plan", "subscription"), ("credits", "provider-credits")):
+        for run, route, past in (
+                ("plan", "subscription", None),
+                ("credits", "provider-credits", None),
+                # 40 of 100 input tokens (10 of 30 cached) and 4 of 10 output past the limit.
+                ("partial", "subscription", {"input_tokens": 40, "cached_input_tokens": 10,
+                                             "cache_write_input_tokens": 0, "output_tokens": 4})):
             path = self.tmp_path / run / ".aop" / "runs" / run / "result.json"
-            _write_aop_result(path, run_id=run, session_id=run, billing_route=route)
+            _write_aop_result(path, run_id=run, session_id=run, billing_route=route,
+                              usage_past_limit=past, cost_usd=1.1)
             results.append(path.as_posix())
 
-        rows = duckdb.sql(f"SELECT session, billing FROM ({main_mod._aop_sql(main_mod._sql_file_list(results))}) "
-                          "ORDER BY session").fetchall()
+        rows = duckdb.sql(f"""
+            SELECT session, billing, input_tokens, cache_read_tokens, output_tokens,
+                   round(cost_usd, 3)
+            FROM ({main_mod._aop_sql(main_mod._sql_file_list(results))})
+            ORDER BY session, billing NULLS FIRST""").fetchall()
 
-        assert rows == [("credits", "credits"), ("plan", None)]
+        assert rows == [
+            ("credits", "credits", 70, 30, 10, 1.1),
+            ("partial", None, 40, 20, 6, 0.66),
+            ("partial", "credits", 30, 10, 4, 0.44),
+            ("plan", None, 70, 30, 10, 1.1),
+        ]
 
     def test_claude_includes_subagents_but_not_compaction_duplicates(self):
         tmp_path = self.tmp_path

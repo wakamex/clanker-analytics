@@ -76,7 +76,7 @@ def plans_for(args: argparse.Namespace) -> dict[str, tuple[str, float]]:
 CACHE_DIR = Path.home() / ".cache" / "clanker-analytics"
 CACHE_FILE = CACHE_DIR / "tokens.parquet"
 CACHE_META_FILE = CACHE_DIR / "tokens-meta.json"
-CACHE_SCHEMA_VERSION = 34
+CACHE_SCHEMA_VERSION = 35
 
 AGY_METADATA_TOOL = "Agy metadata"
 # AOP 0.3.0 and later copies every result it writes here as <run_id>.json, so a run's
@@ -201,7 +201,9 @@ TOKEN_SCHEMA = """
     quota_limit_id VARCHAR,
     quota_plan VARCHAR,
     message_id VARCHAR,
-    billing VARCHAR
+    billing VARCHAR,
+    quota_limit_reached BOOLEAN,
+    quota_has_credits BOOLEAN
 """
 
 # On Windows, discover WSL home paths for additional data sources
@@ -485,20 +487,21 @@ token_entries AS (
                 r.payload_json, '$.rate_limits.secondary.window_minutes') as INTEGER) = 10080
             THEN json_extract_string(r.payload_json, '$.rate_limits.plan_type')
         END as quota_plan,
-        -- Whether this reading shows a full window of the plan on an account with credits.
-        -- Without credits, a request past a limit is refused rather than paid with credits.
-        (greatest(
-                    coalesce(try_cast(json_extract_string(
-                        r.payload_json, '$.rate_limits.primary.used_percent') as DOUBLE), 0),
-                    coalesce(try_cast(json_extract_string(
-                        r.payload_json, '$.rate_limits.secondary.used_percent') as DOUBLE), 0)) >= 100
-                  OR json_extract_string(r.payload_json, '$.rate_limits.rate_limit_reached_type')
-                     IS NOT NULL)
-             AND (coalesce(try_cast(json_extract_string(
-                      r.payload_json, '$.rate_limits.credits.has_credits') as BOOLEAN), false)
-                  OR coalesce(try_cast(json_extract_string(
-                      r.payload_json, '$.rate_limits.credits.unlimited') as BOOLEAN), false))
-            as past_limit,
+        -- Whether this request's own limit reading, which follows it, shows a window of the
+        -- plan full or a limit reached, and whether the account had credits then.
+        greatest(
+            coalesce(try_cast(json_extract_string(
+                r.payload_json, '$.rate_limits.primary.used_percent') as DOUBLE), 0),
+            coalesce(try_cast(json_extract_string(
+                r.payload_json, '$.rate_limits.secondary.used_percent') as DOUBLE), 0)) >= 100
+          OR json_extract_string(r.payload_json, '$.rate_limits.rate_limit_reached_type')
+             IS NOT NULL as limit_reached,
+        coalesce(try_cast(json_extract_string(
+            r.payload_json, '$.rate_limits.credits.has_credits') as BOOLEAN), false)
+          OR coalesce(try_cast(json_extract_string(
+            r.payload_json, '$.rate_limits.credits.unlimited') as BOOLEAN), false) as has_credits,
+        json_extract(r.payload_json, '$.rate_limits') IS NOT NULL
+          AND json_type(json_extract(r.payload_json, '$.rate_limits')) = 'OBJECT' as has_rate_limits,
         LAG(try_cast(json_extract_string(
             r.payload_json, '$.info.total_token_usage.total_tokens') as BIGINT))
             OVER (PARTITION BY r.filename ORDER BY r.timestamp) as prev_cum
@@ -541,12 +544,10 @@ SELECT
     t.quota_window_minutes,
     t.quota_limit_id,
     t.quota_plan,
-    -- A request is judged by the limits reported before it: the session's previous reading,
-    -- or its own for a session's first request. The request that fills a window is still
-    -- the plan's; those after it are paid with credits.
-    CASE WHEN coalesce(lag(t.past_limit) OVER (PARTITION BY t.filename ORDER BY t.timestamp),
-                       t.past_limit)
-         THEN 'credits' END as billing
+    -- Whether each request was paid with credits is decided across sessions after loading,
+    -- by _mark_codex_credits.
+    CASE WHEN t.has_rate_limits THEN t.limit_reached END as quota_limit_reached,
+    CASE WHEN t.has_rate_limits THEN t.has_credits END as quota_has_credits
 FROM token_entries t
 LEFT JOIN projects p ON t.filename = p.filename
 WHERE (t.cum_total IS NULL OR t.cum_total != coalesce(t.prev_cum, -1))
@@ -1097,6 +1098,14 @@ WHERE t.total_tokens > 0
 AOP_USAGE_SCHEMA = "aop-token-usage-v3"
 
 
+def _aop_part(column: str, past: str) -> str:
+    """SQL for one part of an AOP run's tokens: credits says which part."""
+    return f"""CASE
+        WHEN billing_route = 'provider-credits' THEN CASE WHEN credits THEN {column} ELSE 0 END
+        WHEN credits THEN least({past}, {column})
+        ELSE {column} - least({past}, {column}) END"""
+
+
 def _aop_sql(source_expr: str) -> str:
     """Load the per-run usage Agent Orchestration Process records in v3 results."""
     return f"""
@@ -1138,6 +1147,20 @@ stored AS (
         try_cast(json_extract_string(
             result_json, '$.calculated_cost.amount_usd') as DOUBLE) as cost_usd,
         json_extract_string(result_json, '$.billing.route') as billing_route,
+        -- The tokens of the run's requests paid with credits, recorded since AOP's per-request
+        -- rule; input includes cached input.
+        greatest(coalesce(try_cast(json_extract_string(
+            result_json, '$.billing.quota.usage_past_limit.input_tokens') as BIGINT), 0), 0)
+            as past_input,
+        greatest(coalesce(try_cast(json_extract_string(
+            result_json, '$.billing.quota.usage_past_limit.cached_input_tokens') as BIGINT), 0), 0)
+            as past_cached,
+        greatest(coalesce(try_cast(json_extract_string(
+            result_json, '$.billing.quota.usage_past_limit.cache_write_input_tokens') as BIGINT), 0), 0)
+            as past_cache_write,
+        greatest(coalesce(try_cast(json_extract_string(
+            result_json, '$.billing.quota.usage_past_limit.output_tokens') as BIGINT), 0), 0)
+            as past_output,
         -- The directory that owns the run's .aop, the project when the result names no
         -- project_dir.
         regexp_extract(json_extract_string(result_json, '$.state_root'),
@@ -1161,12 +1184,26 @@ normalized AS (
         ELSE error('unsupported AOP accounting status')
     END
 ),
-tokens AS (
+whole AS (
     SELECT
         *,
         greatest(normalized_input - cached_input - cache_write_input, 0) as uncached_input,
-        least(cache_write_1h_input, cache_write_input) as cache_write_1h
+        least(cache_write_1h_input, cache_write_input) as cache_write_1h,
+        greatest(past_input - past_cached - past_cache_write, 0) as past_uncached
     FROM normalized
+),
+tokens AS (
+    -- Each run as the part its plan covered and the part paid with credits: all of it when
+    -- AOP routed the whole run to credits, else the requests AOP counted past the limit.
+    SELECT
+        * REPLACE (
+            {_aop_part("uncached_input", "past_uncached")} as uncached_input,
+            {_aop_part("cached_input", "past_cached")} as cached_input,
+            {_aop_part("cache_write_input", "past_cache_write")} as cache_write_input,
+            {_aop_part("processed_output", "past_output")} as processed_output,
+            {_aop_part("cache_write_1h", "past_cache_write")} as cache_write_1h),
+        uncached_input + cached_input + cache_write_input + processed_output as run_total
+    FROM whole, (VALUES (false), (true)) part(credits)
 )
 SELECT
     CASE provider
@@ -1200,7 +1237,8 @@ SELECT
     1 as turn_count,
     NULL::BIGINT as retained_tokens,
     'aop' as source_kind,
-    cost_usd,
+    cost_usd * (uncached_input + cached_input + cache_write_input + processed_output)
+        / nullif(run_total, 0) as cost_usd,
     filename as source_file,
     timestamp,
     '' as rate_mode,
@@ -1209,8 +1247,7 @@ SELECT
     NULL::INTEGER as quota_window_minutes,
     NULL::VARCHAR as quota_limit_id,
     cache_write_1h::INT as cache_write_1h_tokens,
-    -- AOP marks a run its provider billed to credits once the plan's quota ran out.
-    CASE WHEN billing_route = 'provider-credits' THEN 'credits' END as billing
+    CASE WHEN credits THEN 'credits' END as billing
 FROM tokens
 WHERE timestamp IS NOT NULL
   AND run_id IS NOT NULL
@@ -2239,6 +2276,7 @@ def _rebuild_tokens(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapsh
     _drop_moved_codex_logs(db, files, timer)
     _count_claude_messages_once(db, timer)
     _name_claude_projects(db, timer)
+    _mark_codex_credits(db, timer)
     _deduplicate_aop(db, timer)
     with timer.span("price rows"):
         price_tokens(db, all_rows=True)
@@ -2399,6 +2437,33 @@ def _name_claude_projects(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> N
             WHERE tokens.tool = 'Claude Code' AND coalesce(tokens.source_kind, 'native') = 'native'
               AND regexp_extract(tokens.source_file, '/projects/([^/]+)/', 1) = launch.folder
               AND NOT {AOP_STATE_ROOT_FILE}
+        """)
+
+
+def _mark_codex_credits(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> None:
+    """Mark the Codex requests paid with credits after the plan's quota ran out.
+
+    A request is paid with credits when its own limit reading, which follows it, shows a
+    window full or a limit reached on an account with credits, and the latest earlier
+    reading from any session also showed a limit reached, or there is none. The request
+    that fills a window is the plan's; a request after a window resets, whose own reading is
+    under 100%, is the plan's again. AOP judges its runs by the same rule within each run.
+    """
+    with timer.span("mark Codex credits"):
+        db.execute("""
+            UPDATE tokens SET billing = marked.billing
+            FROM (
+                SELECT rowid AS id, CASE
+                    WHEN quota_limit_reached AND quota_has_credits
+                     AND coalesce(lag(quota_limit_reached) OVER (
+                             ORDER BY try_cast(timestamp AS TIMESTAMPTZ), source_file),
+                         true)
+                    THEN 'credits' END AS billing
+                FROM tokens
+                WHERE tool = 'Codex' AND coalesce(source_kind, 'native') = 'native'
+                  AND quota_limit_reached IS NOT NULL
+            ) AS marked
+            WHERE tokens.rowid = marked.id
         """)
 
 
@@ -2684,6 +2749,7 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
         _drop_moved_codex_logs(db, {path: files[path] for path in changed}, timer)
         _count_claude_messages_once(db, timer)
         _name_claude_projects(db, timer)
+        _mark_codex_credits(db, timer)
         _deduplicate_aop(db, timer)
         with timer.span("price rows"):
             price_tokens(db, all_rows=reprice)
