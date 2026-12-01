@@ -1184,7 +1184,7 @@ stored AS (
             result_json, '$.billing.quota.usage_past_limit.output_tokens') as BIGINT), 0), 0)
             as past_output,
         -- One entry per model request of a Codex run: its time, its own tokens and the limit
-        -- report that followed it, recorded since AOP 8841868.
+        -- report that followed it, recorded since AOP 0.7.4.
         coalesce(json_extract(result_json, '$.billing.quota.request_facts[*]'), []) as facts,
         json_extract(result_json, '$.billing.quota.limits_before_first') as limits_before_first,
         -- The directory that owns the run's .aop, the project when the result names no
