@@ -1161,6 +1161,9 @@ stored AS (
         greatest(coalesce(try_cast(json_extract_string(
             result_json, '$.billing.quota.usage_past_limit.output_tokens') as BIGINT), 0), 0)
             as past_output,
+        -- One entry per model request of a Codex run: its time, its own tokens and the limit
+        -- report that followed it, recorded since AOP 8841868.
+        coalesce(json_extract(result_json, '$.billing.quota.request_facts[*]'), []) as facts,
         -- The directory that owns the run's .aop, the project when the result names no
         -- project_dir.
         regexp_extract(json_extract_string(result_json, '$.state_root'),
@@ -1202,8 +1205,54 @@ tokens AS (
             {_aop_part("cache_write_input", "past_cache_write")} as cache_write_input,
             {_aop_part("processed_output", "past_output")} as processed_output,
             {_aop_part("cache_write_1h", "past_cache_write")} as cache_write_1h),
-        uncached_input + cached_input + cache_write_input + processed_output as run_total
+        uncached_input + cached_input + cache_write_input + processed_output as run_total,
+        NULL::BOOLEAN as limit_reached,
+        NULL::BOOLEAN as limit_has_credits
     FROM whole, (VALUES (false), (true)) part(credits)
+    WHERE len(facts) = 0
+),
+fact_rows AS (
+    SELECT *, try_cast(json_extract_string(fact, '$.tokens.input_tokens') as BIGINT) as f_input,
+           try_cast(json_extract_string(fact, '$.tokens.cached_input_tokens') as BIGINT) as f_cached,
+           try_cast(json_extract_string(fact, '$.tokens.cache_write_input_tokens') as BIGINT)
+               as f_write,
+           try_cast(json_extract_string(fact, '$.tokens.output_tokens') as BIGINT) as f_output,
+           json_extract(fact, '$.limits_after') as limits
+    FROM (SELECT *, unnest(facts) as fact FROM whole WHERE len(facts) > 0)
+),
+requests AS (
+    -- A run with per-request facts as one row per request, at the request's own time, with
+    -- the limit state that followed it; _mark_codex_credits applies the billing rule to
+    -- these rows with every session's. The run's recorded cost is split by tokens.
+    SELECT
+        * REPLACE (
+            greatest(coalesce(f_input, 0) - coalesce(f_cached, 0) - coalesce(f_write, 0), 0)
+                as uncached_input,
+            coalesce(f_cached, 0) as cached_input,
+            coalesce(f_write, 0) as cache_write_input,
+            coalesce(f_output, 0) as processed_output,
+            0 as cache_write_1h,
+            strftime(timezone('UTC', to_timestamp(
+                try_cast(json_extract_string(fact, '$.at_ms') as BIGINT) / 1000.0)),
+                '%Y-%m-%dT%H:%M:%S.%gZ') as timestamp),
+        false as credits,
+        sum(coalesce(f_input, 0) + coalesce(f_output, 0)) OVER (PARTITION BY filename) as run_total,
+        CASE WHEN limits IS NOT NULL AND json_type(limits) = 'OBJECT' THEN
+            greatest(coalesce(try_cast(json_extract_string(limits, '$.primary.used_percent') as DOUBLE), 0),
+                     coalesce(try_cast(json_extract_string(limits, '$.secondary.used_percent') as DOUBLE), 0))
+                >= 100
+            OR json_extract_string(limits, '$.rate_limit_reached_type') IS NOT NULL
+        END as limit_reached,
+        CASE WHEN limits IS NOT NULL AND json_type(limits) = 'OBJECT' THEN
+            coalesce(try_cast(json_extract_string(limits, '$.has_credits') as BOOLEAN), false)
+            OR coalesce(try_cast(json_extract_string(limits, '$.unlimited_credits') as BOOLEAN), false)
+        END as limit_has_credits
+    FROM fact_rows
+),
+pieces AS (
+    SELECT * EXCLUDE (fact, f_input, f_cached, f_write, f_output, limits) FROM requests
+    UNION ALL BY NAME
+    SELECT * FROM tokens
 )
 SELECT
     CASE provider
@@ -1247,8 +1296,10 @@ SELECT
     NULL::INTEGER as quota_window_minutes,
     NULL::VARCHAR as quota_limit_id,
     cache_write_1h::INT as cache_write_1h_tokens,
-    CASE WHEN credits THEN 'credits' END as billing
-FROM tokens
+    CASE WHEN credits THEN 'credits' END as billing,
+    limit_reached as quota_limit_reached,
+    limit_has_credits as quota_has_credits
+FROM pieces
 WHERE timestamp IS NOT NULL
   AND run_id IS NOT NULL
   AND uncached_input + cached_input + cache_write_input + processed_output > 0
@@ -2447,7 +2498,8 @@ def _mark_codex_credits(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> Non
     window full or a limit reached on an account with credits, and the latest earlier
     reading from any session also showed a limit reached, or there is none. The request
     that fills a window is the plan's; a request after a window resets, whose own reading is
-    under 100%, is the plan's again. AOP judges its runs by the same rule within each run.
+    under 100%, is the plan's again. The requests of AOP runs whose results record
+    per-request facts are judged here too, alongside every native session's.
     """
     with timer.span("mark Codex credits"):
         db.execute("""
@@ -2460,8 +2512,7 @@ def _mark_codex_credits(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> Non
                          true)
                     THEN 'credits' END AS billing
                 FROM tokens
-                WHERE tool = 'Codex' AND coalesce(source_kind, 'native') = 'native'
-                  AND quota_limit_reached IS NOT NULL
+                WHERE tool = 'Codex' AND quota_limit_reached IS NOT NULL
             ) AS marked
             WHERE tokens.rowid = marked.id
         """)

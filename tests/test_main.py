@@ -413,6 +413,42 @@ class TestSourceLoaders(Case):
             ("03:00.000Z", "credits"), ("04:00.000Z", "credits"), ("06:00.000Z", "credits"),
             ("08:00.000Z", None), ("10:00.000Z", None), ("11:00.000Z", None)]
 
+    def test_aop_codex_run_with_request_facts_is_billed_per_request(self):
+        path = self.tmp_path / "facts" / ".aop" / "runs" / "facts" / "result.json"
+        _write_aop_result(path, run_id="facts", session_id="facts", input_tokens=300,
+                          cached_input_tokens=90, output_tokens=30, reasoning_output_tokens=0,
+                          cost_usd=3.0, billing_route="subscription")
+        result = json.loads(path.read_text())
+
+        def fact(second, weekly):
+            return {"at_ms": 1796000000000 + second * 1000,
+                    "tokens": {"input_tokens": 100, "cached_input_tokens": 30,
+                               "cache_write_input_tokens": 0, "output_tokens": 10,
+                               "reasoning_output_tokens": 0},
+                    "limits_after": {"at_ms": 1796000000000 + second * 1000 + 1,
+                                     "primary": {"used_percent": 40.0, "window_minutes": 300,
+                                                 "resets_at": 1796010000},
+                                     "secondary": {"used_percent": weekly, "window_minutes": 10080,
+                                                   "resets_at": 1796300000},
+                                     "rate_limit_reached_type": None,
+                                     "has_credits": True, "unlimited_credits": False}}
+
+        # Recorded by AOP as subscription, but judged here from the facts.
+        result["billing"]["quota"] = {"plan_type": "plus", "limits_before_first": None,
+                                      "request_facts": [fact(1, 99.0), fact(2, 100.0), fact(3, 100.0)]}
+        path.write_text(json.dumps(result))
+        db = duckdb.connect()
+        db.execute("CREATE TABLE tokens AS " + main_mod._aop_sql(main_mod._sql_file_list([path.as_posix()])))
+
+        main_mod._mark_codex_credits(db, main_mod.DebugTimer(False))
+
+        assert db.sql("SELECT timestamp, input_tokens, cache_read_tokens, round(cost_usd, 2), billing "
+                      "FROM tokens ORDER BY timestamp").fetchall() == [
+            ("2026-11-30T00:53:21.000Z", 70, 30, 1.0, None),
+            ("2026-11-30T00:53:22.000Z", 70, 30, 1.0, None),
+            ("2026-11-30T00:53:23.000Z", 70, 30, 1.0, "credits"),
+        ]
+
     def test_aop_run_is_split_into_its_plan_and_credit_paid_parts(self):
         results = []
         for run, route, past in (
