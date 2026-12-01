@@ -360,7 +360,7 @@ class TestSourceLoaders(Case):
         assert result[0][18] == "2026-08-13T05:00:12.000Z"
         assert result[0][20:] == (41.0, 1787200000, 10080, "codex", "pro", None)
 
-    def test_codex_request_made_with_a_full_window_and_credits_is_billed_to_credits(self):
+    def test_codex_request_after_a_full_window_with_credits_is_billed_to_credits(self):
         path = self.tmp_path / "rollout-019ffa59-948d-72f0-bc73-2e1b6b4880ce.jsonl"
 
         def event(second, primary, secondary, reached=None, has_credits=True):
@@ -381,16 +381,18 @@ class TestSourceLoaders(Case):
 
         rows = [{"timestamp": "2026-12-01T05:00:00.000Z", "type": "turn_context",
                  "payload": {"model": "gpt-6-luna"}},
-                event(1, 40.0, 99.0), event(2, 40.0, 100.0), event(3, 100.0, 60.0),
-                event(4, 40.0, 60.0, reached="primary"),
+                # Each request is judged by the limits reported before it. The one that
+                # fills the weekly window is the plan's; those after it are credits.
+                event(1, 40.0, 99.0), event(2, 40.0, 100.0), event(3, 40.0, 100.0),
+                event(4, 40.0, 60.0, reached="primary"), event(5, 40.0, 60.0),
                 # Without credits, a request past a limit is refused, not paid with credits.
-                event(5, 100.0, 60.0, has_credits=False)]
+                event(6, 100.0, 60.0, has_credits=False), event(7, 40.0, 60.0, has_credits=False)]
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
         relation = duckdb.sql(main_mod._codex_sql(main_mod._sql_literal(path.as_posix())))
         billing = [row[-1] for row in sorted(relation.fetchall(), key=lambda row: row[18])]
 
-        assert billing == [None, "credits", "credits", "credits", None]
+        assert billing == [None, None, "credits", "credits", "credits", None, None]
 
     def test_aop_run_its_provider_billed_to_credits_is_marked(self):
         results = []

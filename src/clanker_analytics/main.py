@@ -76,7 +76,7 @@ def plans_for(args: argparse.Namespace) -> dict[str, tuple[str, float]]:
 CACHE_DIR = Path.home() / ".cache" / "clanker-analytics"
 CACHE_FILE = CACHE_DIR / "tokens.parquet"
 CACHE_META_FILE = CACHE_DIR / "tokens-meta.json"
-CACHE_SCHEMA_VERSION = 33
+CACHE_SCHEMA_VERSION = 34
 
 AGY_METADATA_TOOL = "Agy metadata"
 # AOP 0.3.0 and later copies every result it writes here as <run_id>.json, so a run's
@@ -485,10 +485,9 @@ token_entries AS (
                 r.payload_json, '$.rate_limits.secondary.window_minutes') as INTEGER) = 10080
             THEN json_extract_string(r.payload_json, '$.rate_limits.plan_type')
         END as quota_plan,
-        -- A request made while a window of the plan is full, on an account with credits, is
-        -- paid with credits; without credits such a request is refused.
-        CASE
-            WHEN (greatest(
+        -- Whether this reading shows a full window of the plan on an account with credits.
+        -- Without credits, a request past a limit is refused rather than paid with credits.
+        (greatest(
                     coalesce(try_cast(json_extract_string(
                         r.payload_json, '$.rate_limits.primary.used_percent') as DOUBLE), 0),
                     coalesce(try_cast(json_extract_string(
@@ -499,8 +498,7 @@ token_entries AS (
                       r.payload_json, '$.rate_limits.credits.has_credits') as BOOLEAN), false)
                   OR coalesce(try_cast(json_extract_string(
                       r.payload_json, '$.rate_limits.credits.unlimited') as BOOLEAN), false))
-            THEN 'credits'
-        END as billing,
+            as past_limit,
         LAG(try_cast(json_extract_string(
             r.payload_json, '$.info.total_token_usage.total_tokens') as BIGINT))
             OVER (PARTITION BY r.filename ORDER BY r.timestamp) as prev_cum
@@ -543,7 +541,12 @@ SELECT
     t.quota_window_minutes,
     t.quota_limit_id,
     t.quota_plan,
-    t.billing
+    -- A request is judged by the limits reported before it: the session's previous reading,
+    -- or its own for a session's first request. The request that fills a window is still
+    -- the plan's; those after it are paid with credits.
+    CASE WHEN coalesce(lag(t.past_limit) OVER (PARTITION BY t.filename ORDER BY t.timestamp),
+                       t.past_limit)
+         THEN 'credits' END as billing
 FROM token_entries t
 LEFT JOIN projects p ON t.filename = p.filename
 WHERE (t.cum_total IS NULL OR t.cum_total != coalesce(t.prev_cum, -1))
