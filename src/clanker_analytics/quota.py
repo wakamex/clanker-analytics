@@ -1239,12 +1239,17 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             WHERE observed_at IS NOT NULL
         ), flagged AS (
             -- A manual reset, such as a banked reset, empties a window without moving its
-            -- reset time: a reading far below the one before it in the same period.
-            SELECT *, CASE WHEN used_pct <= lag(used_pct) OVER (
-                    PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account
-                    ORDER BY observed_at) - {MANUAL_RESET_DROP}
+            -- reset time: a reading far below the one before it in the same period, with
+            -- the next reading low too. A stale reading logged by a parallel session is
+            -- followed by one back at the earlier level, so it starts no segment.
+            SELECT *, CASE WHEN used_pct <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
+                            AND coalesce(lead(used_pct) OVER period, used_pct)
+                                <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
                 THEN 1 ELSE 0 END as reset_here
             FROM canonical
+            WINDOW period AS (
+                PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account
+                ORDER BY observed_at)
         ), segmented AS (
             SELECT *, sum(reset_here) OVER (
                 PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account

@@ -1022,6 +1022,19 @@ class TestQuota(Case):
         assert (after["manual_resets_before"], after["used_pct"], after["api_equivalent_cost_usd"]) == (1, 20, 20)
         assert after["window_start"] == "2026-12-01T02:00:00Z"
 
+        # A stale reading from a parallel session, followed by one back at the earlier level,
+        # is no reset.
+        db.execute("DELETE FROM tokens")
+        db.executemany(
+            "INSERT INTO tokens (tool, model, rate_mode, source_kind, input_tokens, output_tokens, "
+            "cache_write_tokens, cache_read_tokens, total_tokens, cost_usd, timestamp, quota_used_pct, "
+            "quota_resets_at, quota_window_minutes, quota_limit_id, pricing) "
+            "VALUES ('Codex', 'gpt-6-luna', '', 'native', 0, 0, 0, 0, 100, ?, ?, ?, ?, 10080, 'codex', 'model-prices')",
+            [(30.0, "2026-12-01T00:00:00Z", 90, reset), (5.0, "2026-12-01T00:01:00Z", 60, reset),
+             (10.0, "2026-12-01T00:02:00Z", 92, reset)])
+        period, = build_quota_history(db, "cost_usd", "test-rate-card")["periods"]
+        assert (period["manual_resets_before"], period["api_equivalent_cost_usd"]) == (0, 45)
+
     def test_quota_history_names_the_plan_each_period_reported(self):
         tmp_path = self.tmp_path
         db = duckdb.connect()
