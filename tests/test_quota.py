@@ -991,6 +991,37 @@ class TestQuota(Case):
 
         assert period["api_equivalent_cost_usd"] == 20
 
+    def test_quota_history_splits_a_period_at_a_manual_reset(self):
+        db = duckdb.connect()
+        db.execute("""
+            CREATE TABLE tokens (
+                tool VARCHAR, model VARCHAR, rate_mode VARCHAR, source_kind VARCHAR,
+                input_tokens BIGINT, output_tokens BIGINT, cache_write_tokens BIGINT,
+                cache_read_tokens BIGINT, total_tokens BIGINT, cost_usd DOUBLE,
+                timestamp VARCHAR, quota_used_pct DOUBLE, quota_resets_at BIGINT,
+                quota_window_minutes INTEGER, quota_limit_id VARCHAR, billing VARCHAR,
+                pricing VARCHAR
+            )
+        """)
+        reset = int(datetime(2026, 12, 7, tzinfo=timezone.utc).timestamp())
+        db.executemany(
+            "INSERT INTO tokens VALUES ('Codex', 'gpt-6-luna', '', 'native', 0, 0, 0, 0, 100, ?, ?, ?, ?, 10080, 'codex', ?, 'model-prices')",
+            [
+                (30.0, "2026-12-01T00:00:00Z", 60, reset, None),
+                (20.0, "2026-12-01T01:00:00Z", 100, reset, None),
+                (9.0, "2026-12-01T02:00:00Z", 100, reset, "credits"),
+                # A banked reset empties the window; its reset time stays.
+                (4.0, "2026-12-01T03:00:00Z", 2, reset, None),
+                (16.0, "2026-12-01T04:00:00Z", 20, reset, None),
+            ],
+        )
+
+        before, after = build_quota_history(db, "cost_usd", "test-rate-card")["periods"]
+
+        assert (before["manual_resets_before"], before["used_pct"], before["api_equivalent_cost_usd"]) == (0, 100, 50)
+        assert (after["manual_resets_before"], after["used_pct"], after["api_equivalent_cost_usd"]) == (1, 20, 20)
+        assert after["window_start"] == "2026-12-01T02:00:00Z"
+
     def test_quota_history_names_the_plan_each_period_reported(self):
         tmp_path = self.tmp_path
         db = duckdb.connect()

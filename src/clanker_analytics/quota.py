@@ -22,6 +22,10 @@ DEFAULT_LOOKBACKS = (3600, 6 * 3600, 24 * 3600)
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
 DEFAULT_DB_PATH = STATE_DIR / "clanker-analytics" / "quota.sqlite3"
 
+# A reading at least this many points below the one before it, with the period's reset time
+# unchanged, is a manual reset such as a banked reset.
+MANUAL_RESET_DROP = 25
+
 # Usage the subscription paid for: requests made after a plan's quota ran out are billed to
 # credits, so they show what the plan holds beyond its limit, not within it.
 SUBSCRIPTION_USAGE = "coalesce(billing, '') != 'credits'"
@@ -1229,10 +1233,32 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
         if recorded:
             insert_rows(token_db, "quota_observations", recorded)
     rows = token_db.execute(f"""
-        WITH observations AS (
+        WITH canonical AS (
+            SELECT *, round(resets_at / 300.0)::BIGINT * 300 as canonical_resets_at
+            FROM quota_observations
+            WHERE observed_at IS NOT NULL
+        ), flagged AS (
+            -- A manual reset, such as a banked reset, empties a window without moving its
+            -- reset time: a reading far below the one before it in the same period.
+            SELECT *, CASE WHEN used_pct <= lag(used_pct) OVER (
+                    PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account
+                    ORDER BY observed_at) - {MANUAL_RESET_DROP}
+                THEN 1 ELSE 0 END as reset_here
+            FROM canonical
+        ), segmented AS (
+            SELECT *, sum(reset_here) OVER (
+                PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account
+                ORDER BY observed_at ROWS UNBOUNDED PRECEDING) as segment
+            FROM flagged
+        ), observations AS (
             SELECT
                 tool as quota_tool,
-                round(resets_at / 300.0)::BIGINT * 300 as canonical_resets_at,
+                canonical_resets_at,
+                segment,
+                -- A segment after a manual reset holds the use since the last reading before it.
+                lag(max(observed_at)) OVER (
+                    PARTITION BY tool, canonical_resets_at, window_minutes, limit_id, account
+                    ORDER BY segment) as segment_start,
                 arg_max(resets_at, observed_at) as quota_resets_at,
                 window_minutes as quota_window_minutes,
                 limit_id as quota_limit_id,
@@ -1247,9 +1273,8 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
                 arg_max(plan, observed_at) FILTER (WHERE plan IS NOT NULL) as plan,
                 -- Once the period read 100%, further use was paid with credits.
                 min(observed_at) FILTER (WHERE used_pct >= 100) as full_at
-            FROM quota_observations
-            WHERE observed_at IS NOT NULL
-            GROUP BY quota_tool, canonical_resets_at, window_minutes, limit_id, account
+            FROM segmented
+            GROUP BY quota_tool, canonical_resets_at, segment, window_minutes, limit_id, account
         ), active AS (
             -- A period's usage starts no earlier than the last snapshot of another account
             -- of the same tool before it, which marks a switch between logins.
@@ -1263,6 +1288,8 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
         SELECT
             o.quota_tool,
             o.quota_resets_at,
+            o.segment,
+            cast(o.segment_start AS VARCHAR) as segment_start,
             o.quota_window_minutes,
             o.quota_limit_id,
             o.last_used_pct,
@@ -1292,37 +1319,43 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
              >= to_timestamp(o.quota_resets_at)
                 - o.quota_window_minutes * INTERVAL '1 minute'
          AND try_cast(t.timestamp AS TIMESTAMPTZ)
+             > coalesce(o.segment_start, '-infinity'::TIMESTAMPTZ)
+         AND try_cast(t.timestamp AS TIMESTAMPTZ)
              > coalesce(o.other_account_seen, '-infinity'::TIMESTAMPTZ)
          AND try_cast(t.timestamp AS TIMESTAMPTZ) <= coalesce(o.full_at, o.observed_at)
          AND coalesce(t.billing, '') != 'credits'
          AND (len(o.model_patterns) = 0
               OR len(list_filter(o.model_patterns, lambda pattern: lower(t.model) LIKE pattern)) > 0)
         GROUP BY
-            o.quota_tool, o.quota_resets_at, o.quota_window_minutes, o.quota_limit_id,
+            o.quota_tool, o.quota_resets_at, o.segment, o.segment_start,
+            o.quota_window_minutes, o.quota_limit_id,
             o.last_used_pct, o.max_used_pct, o.first_observed_at,
             o.observed_at, o.observation_count, o.account, o.plan,
             coalesce(nullif(t.model, ''), 'unknown'),
             coalesce(nullif(t.rate_mode, ''), 'default'),
             coalesce(t.source_kind, 'native')
-        ORDER BY o.quota_resets_at, o.quota_tool, api_cost_usd DESC, total_tokens DESC
+        ORDER BY o.quota_resets_at, o.segment, o.quota_tool, api_cost_usd DESC, total_tokens DESC
     """).fetchall()
     columns = [item[0] for item in token_db.description]
 
-    grouped: dict[tuple[str, int, int, str], dict[str, Any]] = {}
+    grouped: dict[tuple[str, int, int, int, str], dict[str, Any]] = {}
     for raw_row in rows:
         row = dict(zip(columns, raw_row))
         key = (
             row["quota_tool"],
             row["quota_resets_at"],
+            row["segment"],
             row["quota_window_minutes"],
             row["quota_limit_id"],
         )
         period = grouped.setdefault(key, {
             "tool": row["quota_tool"],
-            "window_start": _time_text(
+            "window_start": _time_text(row["segment_start"]) if row["segment_start"] else _time_text(
                 datetime.fromtimestamp(row["quota_resets_at"], timezone.utc)
                 - timedelta(minutes=row["quota_window_minutes"])
             ),
+            # Each manual reset inside the window starts a new segment of fresh allowance.
+            "manual_resets_before": int(row["segment"]),
             "resets_at": _time_text(row["quota_resets_at"]),
             "observed_at": _time_text(row["observed_at"]),
             "first_observed_at": _time_text(row["first_observed_at"]),
