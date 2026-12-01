@@ -29,7 +29,9 @@ from typing import Any
 
 import numpy as np
 
-from clanker_analytics.quota import PROVIDER_TO_TOOL, _parse_time, _time_text
+from clanker_analytics.quota import (
+    PROVIDER_TO_TOOL, SUBSCRIPTION_USAGE, _parse_time, _time_text, ensure_billing_column,
+)
 from clanker_analytics.rows import insert_rows
 
 # Models with less than this share of the fitted usage are fitted together as "other".
@@ -138,6 +140,7 @@ def interval_spend(token_db: Any, tool: str,
     """Each model's API dollars of the tool's usage within each interval; the same dollars by
     token kind (TOKEN_KINDS, then any cost not split by kind); each model's cache-read
     dollars; and each model's dollars by kind over all intervals."""
+    ensure_billing_column(token_db)
     token_db.execute("CREATE OR REPLACE TEMP TABLE rate_intervals (i INTEGER, s TIMESTAMPTZ, e TIMESTAMPTZ)")
     insert_rows(token_db, "rate_intervals", [(i, s, e) for i, (s, e, *_) in enumerate(intervals)])
     rows = token_db.execute(f"""
@@ -149,7 +152,7 @@ def interval_spend(token_db: Any, tool: str,
         FROM tokens t JOIN rate_intervals r
           ON try_cast(t.timestamp AS TIMESTAMPTZ) > r.s
          AND try_cast(t.timestamp AS TIMESTAMPTZ) <= r.e
-        WHERE t.tool = ?
+        WHERE t.tool = ? AND {SUBSCRIPTION_USAGE.replace("billing", "t.billing")}
         GROUP BY ALL
     """, [tool]).fetchall()
     totals: dict[str, float] = {}

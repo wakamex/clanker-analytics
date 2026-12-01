@@ -960,6 +960,37 @@ class TestQuota(Case):
         assert {item["pricing"] for item in period["model_mix"]} == {"model-prices", "unpriced"}
         assert "unpriced_models" in period["pricing_flags"]
 
+    def test_quota_history_leaves_out_usage_paid_with_credits(self):
+        db = duckdb.connect()
+        db.execute("""
+            CREATE TABLE tokens (
+                tool VARCHAR, model VARCHAR, rate_mode VARCHAR, source_kind VARCHAR,
+                input_tokens BIGINT, output_tokens BIGINT, cache_write_tokens BIGINT,
+                cache_read_tokens BIGINT, total_tokens BIGINT, cost_usd DOUBLE,
+                timestamp VARCHAR, quota_used_pct DOUBLE, quota_resets_at BIGINT,
+                quota_window_minutes INTEGER, quota_limit_id VARCHAR, billing VARCHAR,
+                pricing VARCHAR
+            )
+        """)
+        reset = int(datetime(2026, 12, 7, tzinfo=timezone.utc).timestamp())
+        db.executemany(
+            "INSERT INTO tokens VALUES ('Codex', 'gpt-6-luna', '', ?, 0, 0, 0, 0, 100, ?, ?, ?, ?, ?, ?, ?, 'model-prices')",
+            [
+                ("native", 10.0, "2026-12-01T00:00:00Z", 60, reset, 10080, "codex", None),
+                ("native", 10.0, "2026-12-01T01:00:00Z", 100, reset, 10080, "codex", None),
+                # Requests marked as billed to credits, natively and by AOP.
+                ("native", 7.0, "2026-12-01T02:00:00Z", 100, reset, 10080, "codex", "credits"),
+                ("aop", 5.0, "2026-12-01T02:30:00Z", None, None, None, None, "credits"),
+                # An AOP run without a marker, after the period read 100%.
+                ("aop", 3.0, "2026-12-01T03:00:00Z", None, None, None, None, None),
+                ("native", 4.0, "2026-12-01T04:00:00Z", 100, reset, 10080, "codex", "credits"),
+            ],
+        )
+
+        period, = build_quota_history(db, "cost_usd", "test-rate-card")["periods"]
+
+        assert period["api_equivalent_cost_usd"] == 20
+
     def test_quota_history_names_the_plan_each_period_reported(self):
         tmp_path = self.tmp_path
         db = duckdb.connect()

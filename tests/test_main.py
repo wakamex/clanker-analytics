@@ -84,6 +84,7 @@ def _write_aop_result(
     usage_schema: str = "aop-token-usage-v3",
     accounting_status: str = "complete",
     state_root: Path | None = None,
+    billing_route: str | None = None,
 ) -> None:
     """Write a result, by default in the run directory layout, whose .aop is its state root."""
     if state_root is None:
@@ -136,6 +137,8 @@ def _write_aop_result(
         "state_root": state_root.as_posix(),
     }
     result["accounting_status"] = accounting_status
+    if billing_route:
+        result["billing"] = {"route": billing_route, "credential_source": "chatgpt-oauth"}
     path.write_text(json.dumps(result))
 
 
@@ -355,7 +358,49 @@ class TestSourceLoaders(Case):
 
         assert len(result) == 1
         assert result[0][18] == "2026-08-13T05:00:12.000Z"
-        assert result[0][20:] == (41.0, 1787200000, 10080, "codex", "pro")
+        assert result[0][20:] == (41.0, 1787200000, 10080, "codex", "pro", None)
+
+    def test_codex_request_made_with_a_full_window_is_billed_to_credits(self):
+        path = self.tmp_path / "rollout-019ffa59-948d-72f0-bc73-2e1b6b4880ce.jsonl"
+
+        def event(second, primary, secondary, reached=None):
+            return {"timestamp": f"2026-12-01T05:00:{second:02d}.000Z", "type": "event_msg",
+                    "payload": {"type": "token_count",
+                                "info": {"total_token_usage": {"total_tokens": 100 * second},
+                                         "last_token_usage": {"total_tokens": 100, "input_tokens": 90,
+                                                              "output_tokens": 10}},
+                                "rate_limits": {
+                                    "limit_id": "codex", "plan_type": "plus",
+                                    "primary": {"used_percent": primary, "window_minutes": 300,
+                                                "resets_at": 1796000000},
+                                    "secondary": {"used_percent": secondary, "window_minutes": 10080,
+                                                  "resets_at": 1796300000},
+                                    "credits": {"has_credits": True, "unlimited": False,
+                                                "balance": "56900.28"},
+                                    "rate_limit_reached_type": reached}}}
+
+        rows = [{"timestamp": "2026-12-01T05:00:00.000Z", "type": "turn_context",
+                 "payload": {"model": "gpt-6-luna"}},
+                event(1, 40.0, 99.0), event(2, 40.0, 100.0), event(3, 100.0, 60.0),
+                event(4, 40.0, 60.0, reached="primary")]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+        relation = duckdb.sql(main_mod._codex_sql(main_mod._sql_literal(path.as_posix())))
+        billing = [row[-1] for row in sorted(relation.fetchall(), key=lambda row: row[18])]
+
+        assert billing == [None, "credits", "credits", "credits"]
+
+    def test_aop_run_its_provider_billed_to_credits_is_marked(self):
+        results = []
+        for run, route in (("plan", "subscription"), ("credits", "provider-credits")):
+            path = self.tmp_path / run / ".aop" / "runs" / run / "result.json"
+            _write_aop_result(path, run_id=run, session_id=run, billing_route=route)
+            results.append(path.as_posix())
+
+        rows = duckdb.sql(f"SELECT session, billing FROM ({main_mod._aop_sql(main_mod._sql_file_list(results))}) "
+                          "ORDER BY session").fetchall()
+
+        assert rows == [("credits", "credits"), ("plan", None)]
 
     def test_claude_includes_subagents_but_not_compaction_duplicates(self):
         tmp_path = self.tmp_path

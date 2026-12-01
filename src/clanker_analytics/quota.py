@@ -22,6 +22,15 @@ DEFAULT_LOOKBACKS = (3600, 6 * 3600, 24 * 3600)
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
 DEFAULT_DB_PATH = STATE_DIR / "clanker-analytics" / "quota.sqlite3"
 
+# Usage the subscription paid for: requests made after a plan's quota ran out are billed to
+# credits, so they show what the plan holds beyond its limit, not within it.
+SUBSCRIPTION_USAGE = "coalesce(billing, '') != 'credits'"
+
+
+def ensure_billing_column(db: Any) -> None:
+    db.execute("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS billing VARCHAR")
+
+
 # Tools on Google plans, whose tier ids name different plans.
 GOOGLE_TOOLS = {"Agy", "Gemini"}
 
@@ -648,6 +657,7 @@ def _token_window(db: Any, tool: str, start: datetime, end: datetime,
     if patterns:
         model_clause = " AND (" + " OR ".join("lower(model) LIKE ?" for _ in patterns) + ")"
         parameters.extend(patterns)
+    ensure_billing_column(db)
     rows = db.execute(f"""
         SELECT
             coalesce(nullif(model, ''), 'unknown') as model,
@@ -655,7 +665,7 @@ def _token_window(db: Any, tool: str, start: datetime, end: datetime,
             sum(total_tokens)::BIGINT as tokens,
             sum({cost_expression})::DOUBLE as api_cost_usd
         FROM tokens
-        WHERE tool = ?
+        WHERE tool = ? AND {SUBSCRIPTION_USAGE}
           AND try_cast(timestamp AS TIMESTAMPTZ) > ?
           AND try_cast(timestamp AS TIMESTAMPTZ) <= ?
           {model_clause}
@@ -1193,6 +1203,7 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
         f"CREATE OR REPLACE TEMP TABLE quota_observations ({QUOTA_OBSERVATION_COLUMNS})"
     )
     token_db.execute("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS quota_plan VARCHAR")
+    ensure_billing_column(token_db)
     token_db.execute("""
         INSERT INTO quota_observations
         SELECT
@@ -1233,7 +1244,9 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
                 any_value(model_patterns) as model_patterns,
                 account,
                 -- The plan at the reading the period's used percentage comes from.
-                arg_max(plan, observed_at) FILTER (WHERE plan IS NOT NULL) as plan
+                arg_max(plan, observed_at) FILTER (WHERE plan IS NOT NULL) as plan,
+                -- Once the period read 100%, further use was paid with credits.
+                min(observed_at) FILTER (WHERE used_pct >= 100) as full_at
             FROM quota_observations
             WHERE observed_at IS NOT NULL
             GROUP BY quota_tool, canonical_resets_at, window_minutes, limit_id, account
@@ -1280,7 +1293,8 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
                 - o.quota_window_minutes * INTERVAL '1 minute'
          AND try_cast(t.timestamp AS TIMESTAMPTZ)
              > coalesce(o.other_account_seen, '-infinity'::TIMESTAMPTZ)
-         AND try_cast(t.timestamp AS TIMESTAMPTZ) <= o.observed_at
+         AND try_cast(t.timestamp AS TIMESTAMPTZ) <= coalesce(o.full_at, o.observed_at)
+         AND coalesce(t.billing, '') != 'credits'
          AND (len(o.model_patterns) = 0
               OR len(list_filter(o.model_patterns, lambda pattern: lower(t.model) LIKE pattern)) > 0)
         GROUP BY

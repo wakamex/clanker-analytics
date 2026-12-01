@@ -76,7 +76,7 @@ def plans_for(args: argparse.Namespace) -> dict[str, tuple[str, float]]:
 CACHE_DIR = Path.home() / ".cache" / "clanker-analytics"
 CACHE_FILE = CACHE_DIR / "tokens.parquet"
 CACHE_META_FILE = CACHE_DIR / "tokens-meta.json"
-CACHE_SCHEMA_VERSION = 31
+CACHE_SCHEMA_VERSION = 32
 
 AGY_METADATA_TOOL = "Agy metadata"
 # AOP 0.3.0 and later copies every result it writes here as <run_id>.json, so a run's
@@ -200,7 +200,8 @@ TOKEN_SCHEMA = """
     quota_window_minutes INTEGER,
     quota_limit_id VARCHAR,
     quota_plan VARCHAR,
-    message_id VARCHAR
+    message_id VARCHAR,
+    billing VARCHAR
 """
 
 # On Windows, discover WSL home paths for additional data sources
@@ -484,6 +485,17 @@ token_entries AS (
                 r.payload_json, '$.rate_limits.secondary.window_minutes') as INTEGER) = 10080
             THEN json_extract_string(r.payload_json, '$.rate_limits.plan_type')
         END as quota_plan,
+        -- A request made while a window of the plan is full is paid with credits.
+        CASE
+            WHEN greatest(
+                    coalesce(try_cast(json_extract_string(
+                        r.payload_json, '$.rate_limits.primary.used_percent') as DOUBLE), 0),
+                    coalesce(try_cast(json_extract_string(
+                        r.payload_json, '$.rate_limits.secondary.used_percent') as DOUBLE), 0)) >= 100
+              OR json_extract_string(r.payload_json, '$.rate_limits.rate_limit_reached_type')
+                 IS NOT NULL
+            THEN 'credits'
+        END as billing,
         LAG(try_cast(json_extract_string(
             r.payload_json, '$.info.total_token_usage.total_tokens') as BIGINT))
             OVER (PARTITION BY r.filename ORDER BY r.timestamp) as prev_cum
@@ -525,7 +537,8 @@ SELECT
     t.quota_resets_at,
     t.quota_window_minutes,
     t.quota_limit_id,
-    t.quota_plan
+    t.quota_plan,
+    t.billing
 FROM token_entries t
 LEFT JOIN projects p ON t.filename = p.filename
 WHERE (t.cum_total IS NULL OR t.cum_total != coalesce(t.prev_cum, -1))
@@ -1116,6 +1129,7 @@ stored AS (
             as reasoning_output,
         try_cast(json_extract_string(
             result_json, '$.calculated_cost.amount_usd') as DOUBLE) as cost_usd,
+        json_extract_string(result_json, '$.billing.route') as billing_route,
         -- The directory that owns the run's .aop, the project when the result names no
         -- project_dir.
         regexp_extract(json_extract_string(result_json, '$.state_root'),
@@ -1186,7 +1200,9 @@ SELECT
     NULL::BIGINT as quota_resets_at,
     NULL::INTEGER as quota_window_minutes,
     NULL::VARCHAR as quota_limit_id,
-    cache_write_1h::INT as cache_write_1h_tokens
+    cache_write_1h::INT as cache_write_1h_tokens,
+    -- AOP marks a run its provider billed to credits once the plan's quota ran out.
+    CASE WHEN billing_route = 'provider-credits' THEN 'credits' END as billing
 FROM tokens
 WHERE timestamp IS NOT NULL
   AND run_id IS NOT NULL
