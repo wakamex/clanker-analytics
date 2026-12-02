@@ -2460,6 +2460,39 @@ class TestAppendOnlyLogs(Case):
         assert len(self.load()[0]) == 2
         assert len(self.load(refresh=True)[0]) == 2
 
+    def test_codex_log_compressed_in_place_counts_once(self):
+        self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
+            ("Codex", self.tmp_path / "codex", "*.jsonl"),
+            ("Codex", self.tmp_path / "codex", "*.jsonl.zst"),
+        ])
+        lines = (_codex_line("2026-10-08T10:00:00Z", "session_meta",
+                             {"id": "019fd3f1-91fd-7902-8893-028d79084e33", "cwd": "/code/beta"})
+                 + _codex_line("2026-10-08T10:00:01Z", "turn_context", {"model": "gpt-5.5"})
+                 + _codex_tokens("2026-10-08T10:00:20Z", 100, 100)
+                 + _codex_tokens("2026-10-08T10:01:20Z", 250, 150))
+        self.codex.write_text(lines)
+        rows, _ = self.load()
+
+        # Codex compresses the cold log to rollout-....jsonl.zst and removes the plain one.
+        compressed = self.codex.with_name(self.codex.name + ".zst")
+        duckdb.sql(f"""COPY (SELECT unnest(string_split(rtrim(content, chr(10)), chr(10))) AS line
+                             FROM read_text('{self.codex.as_posix()}'))
+                       TO '{compressed.as_posix()}' (FORMAT csv, HEADER false, QUOTE '', ESCAPE '',
+                                                     DELIMITER chr(1), COMPRESSION zstd)""")
+        self.codex.unlink()
+        compressed_rows, _ = self.load()
+        assert len(compressed_rows) == 2
+        session = rows[0].index("019fd3f1-91fd-7902-8893-028d79084e33")
+        assert {row[session] for row in compressed_rows} == {"019fd3f1-91fd-7902-8893-028d79084e33"}
+        assert {row[1] for row in compressed_rows} == {row[1] for row in rows}
+        assert len(self.load(refresh=True)[0]) == 2
+
+        # A resumed session is written as a plain log again, which is read in place of the
+        # compressed one.
+        self.codex.write_text(lines + _codex_tokens("2026-10-08T11:00:00Z", 400, 150))
+        assert len(self.load()[0]) == 3
+        assert len(self.load(refresh=True)[0]) == 3
+
     def test_each_claude_response_counts_once(self):
         # A response written as three content-block lines whose output grows, then a second
         # response, and a fork that copies the first response into its own transcript.

@@ -14,7 +14,7 @@ import clanker_analytics.main as main_mod
 from support import Case
 
 HARNESSES = Path(__file__).with_name("harnesses.toml")
-HARNESSES_COMMIT = "4bbed9a"
+HARNESSES_COMMIT = "1d70bea"
 READER = "clanker-analytics"
 
 # Spec sheet entry -> the tool its usage is reported as.
@@ -45,7 +45,9 @@ def _example(template: str) -> str:
     """A concrete relative path matching a session template."""
     path = re.sub(r"<[^>]+>", "x1", template)
     path = path.replace("YYYY", "2026").replace("MM", "10").replace("DD", "26")
-    return path.replace("*", "a")
+    # A compressed log gets its own name: beside a plain log of the same name it is left
+    # for the plain one, as Codex rewrites a resumed session uncompressed.
+    return path.replace("*", "z" if template.endswith(".zst") else "a")
 
 
 class TestHarnesses(Case):

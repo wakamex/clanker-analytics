@@ -148,8 +148,11 @@ def _home_trees() -> list[tuple[str, Path, str]]:
         *(("Claude Code", home / "projects", "*.jsonl")
           for home in _aop_run_homes("claude/home/.claude")),
         ("Codex", codex / "sessions", "*.jsonl"),
+        # Codex compresses cold rollouts in the background to Zstandard, keeping the name.
+        ("Codex", codex / "sessions", "*.jsonl.zst"),
         # Codex moves a conversation's log here when it is archived.
         ("Codex", codex / "archived_sessions", "*.jsonl"),
+        ("Codex", codex / "archived_sessions", "*.jsonl.zst"),
         # Gemini CLI keeps its home in GEMINI_CLI_HOME when set, and writes chats as JSON
         # Lines since April 2026, after a single JSON document each before.
         ("Gemini", _gemini_home() / ".gemini" / "tmp", "chats/*.json"),
@@ -516,10 +519,10 @@ token_entries AS (
 )
 SELECT
     'Codex' as tool,
-    lower(coalesce(p.project, regexp_extract(t.filename, '([^/]+)[.]jsonl', 1))) as project,
+    lower(coalesce(p.project, regexp_extract(t.filename, '([^/]+)[.]jsonl(?:[.]zst)?$', 1))) as project,
     -- The thread id ending the rollout file name, which AOP also records for the run.
-    coalesce(nullif(regexp_extract(t.filename, '([0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}})[.]jsonl$', 1), ''),
-             regexp_extract(t.filename, '([^/]+)[.]jsonl', 1)) as session,
+    coalesce(nullif(regexp_extract(t.filename, '([0-9a-f]{{8}}(-[0-9a-f]{{4}}){{3}}-[0-9a-f]{{12}})[.]jsonl(?:[.]zst)?$', 1), ''),
+             regexp_extract(t.filename, '([^/]+)[.]jsonl(?:[.]zst)?$', 1)) as session,
     left(cast(t.timestamp as VARCHAR), 10) as date,
     coalesce(t.model, '') as model,
     t.input_tokens, t.output_tokens, t.cache_write_tokens, t.cache_read_tokens,
@@ -530,7 +533,7 @@ SELECT
     END as total_tokens,
     coalesce(p.execution_type, 'unknown') as execution_type,
     coalesce(p.project_path, p.project,
-             regexp_extract(t.filename, '([^/]+)[.]jsonl', 1)) as project_path,
+             regexp_extract(t.filename, '([^/]+)[.]jsonl(?:[.]zst)?$', 1)) as project_path,
     'exact' as token_count_type,
     1 as turn_count,
     NULL::BIGINT as retained_tokens,
@@ -2067,7 +2070,9 @@ def _iter_source_trees() -> list[tuple[str, Path, str]]:
         trees.extend([
             ("Claude Code", Path(wsl_home) / ".claude" / "projects", "*.jsonl"),
             ("Codex", Path(wsl_home) / ".codex" / "sessions", "*.jsonl"),
+            ("Codex", Path(wsl_home) / ".codex" / "sessions", "*.jsonl.zst"),
             ("Codex", Path(wsl_home) / ".codex" / "archived_sessions", "*.jsonl"),
+            ("Codex", Path(wsl_home) / ".codex" / "archived_sessions", "*.jsonl.zst"),
             ("Gemini", Path(wsl_home) / ".gemini" / "tmp", "chats/*.json"),
             ("Gemini", Path(wsl_home) / ".gemini" / "tmp", "chats/*.jsonl"),
             ("Agy", Path(wsl_home) / ".gemini" / "antigravity-cli" / "brain",
@@ -2141,6 +2146,10 @@ def scan_source_files() -> tuple[dict[str, SourceSnapshot], int, float]:
                 )
         except OSError:
             continue
+    # Codex writes a plain log again when a compressed session resumes; the plain one is
+    # read and the compressed one left, so the session counts once.
+    for path in [path for path in files if path.endswith(".jsonl.zst") and path[:-4] in files]:
+        del files[path]
     return files, dir_count, time.perf_counter() - started
 
 
@@ -2464,19 +2473,21 @@ def _drop_moved_codex_logs(db: duckdb.DuckDBPyConnection, read: dict[str, Source
     """Count a Codex log once after Codex moves it from sessions to archived_sessions.
 
     A log keeps its file name, which ends in its thread id, so rows read just now replace
-    the kept rows of a log with the same name at another path.
+    the kept rows of a log with the same name at another path. Codex also compresses cold
+    logs, adding .zst to the name, which the comparison leaves out.
     """
     logs = [path for path, snapshot in read.items() if snapshot.tool == "Codex"]
     if not logs:
         return
-    name = "regexp_extract(source_file, '[^/]+$')"
+    name = "regexp_replace(regexp_extract(source_file, '[^/]+$'), '[.]zst$', '')"
     with timer.span("drop moved Codex logs"):
         _path_table(db, "read_logs", logs)
         db.execute(f"""
             DELETE FROM tokens
             WHERE tool = 'Codex' AND coalesce(source_kind, 'native') = 'native'
               AND source_file NOT IN (SELECT path FROM read_logs)
-              AND {name} IN (SELECT regexp_extract(path, '[^/]+$') FROM read_logs)
+              AND {name} IN (SELECT regexp_replace(regexp_extract(path, '[^/]+$'), '[.]zst$', '')
+                             FROM read_logs)
         """)
         db.execute("DROP TABLE read_logs")
 
@@ -2680,8 +2691,9 @@ def _read_changed_files(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSn
     Each log's unread lines are copied beside the cache under a path ending in the log's
     own, so the parsers derive the same sessions and projects from its name.
     """
+    # A compressed log cannot be read from a position, so it is read whole.
     logs = {path: snapshot for path, snapshot in files.items()
-            if snapshot.tool in APPEND_ONLY_TOOLS}
+            if snapshot.tool in APPEND_ONLY_TOOLS and not path.endswith(".zst")}
     # A file deleted since the scan keeps its cached rows rather than losing them unread.
     others = {path: snapshot for path, snapshot in files.items()
               if path not in logs and os.path.exists(path)}
@@ -2889,7 +2901,7 @@ def _session_sources(session: str) -> dict[str, SourceSnapshot]:
     prefix = glob_escape(session)
     patterns = {
         "Claude Code": [f"*/{prefix}*.jsonl", f"*/{prefix}*/subagents/agent-*.jsonl"],
-        "Codex": [f"**/rollout-*-{prefix}*.jsonl"],
+        "Codex": [f"**/rollout-*-{prefix}*.jsonl", f"**/rollout-*-{prefix}*.jsonl.zst"],
         # A Gemini CLI chat's name ends in the first 8 characters of its session id.
         "Gemini": [f"*/chats/session-*-{glob_escape(session[:8])}*.json",
                    f"*/chats/session-*-{glob_escape(session[:8])}*.jsonl"],
