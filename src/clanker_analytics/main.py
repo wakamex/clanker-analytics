@@ -832,6 +832,57 @@ def _load_agy_models(db: duckdb.DuckDBPyConnection, transcript_paths: list[str])
         insert_rows(db, AGY_USAGE_TABLE, usage_rows)
 
 
+def _agy_metadata_cte(metadata_expr: str | None) -> str:
+    """The CTEs ending in `metadata`: each session in Antigravity's conversation index and
+    workspace map, with its workspace path."""
+    if metadata_expr:
+        return f"""
+metadata_raw AS (
+    SELECT entry.value as conversation
+    FROM read_json_objects({metadata_expr}, format='auto', ignore_errors=true) source,
+         json_each(source.json, '$.conversations') entry
+),
+latest_raw AS (
+    SELECT entry.key as workspace_path, json_extract_string(entry.value, '$') as session
+    FROM read_json_objects({metadata_expr}, format='auto', ignore_errors=true) source,
+         json_each(source.json) entry
+    WHERE json_type(entry.value) = 'VARCHAR'
+),
+metadata AS (
+    SELECT session, workspace_path FROM (
+        SELECT
+            json_extract_string(conversation, '$.summary.ID') as session,
+            regexp_replace(
+                json_extract_string(conversation, '$.summary.WorkspaceURIs[0]'),
+                '^file://', ''
+            ) as workspace_path,
+            0 as source_rank
+        FROM metadata_raw
+        UNION ALL
+        SELECT session, workspace_path, 1 FROM latest_raw
+    )
+    WHERE session IS NOT NULL
+    QUALIFY row_number() OVER (
+        PARTITION BY session ORDER BY workspace_path IS NOT NULL DESC, source_rank
+    ) = 1
+),
+"""
+    return """
+metadata AS (
+    SELECT NULL::VARCHAR as session, NULL::VARCHAR as workspace_path WHERE false
+),
+"""
+
+
+def _agy_session_workspaces(db: duckdb.DuckDBPyConnection) -> dict[str, str | None]:
+    """Each session Antigravity's metadata lists, with the workspace the reader takes from it."""
+    paths = _agy_metadata_paths()
+    if not paths:
+        return {}
+    ctes = _agy_metadata_cte(_sql_file_list(paths)).strip().removesuffix(",")
+    return dict(db.execute(f"WITH {ctes} SELECT session, workspace_path FROM metadata").fetchall())
+
+
 # Where Antigravity logs have recorded each count of a model call's usage, in order of
 # preference.
 AGY_EXACT_USAGE_PATHS = {
@@ -881,45 +932,7 @@ def _agy_sql(source_expr: str, metadata_expr: str | None = None,
         metadata_expr = _sql_file_list(metadata_paths) if metadata_paths else None
 
     session_filter = "m.session IS NOT NULL" if metadata_expr else "true"
-    if metadata_expr:
-        metadata_cte = f"""
-metadata_raw AS (
-    SELECT entry.value as conversation
-    FROM read_json_objects({metadata_expr}, format='auto', ignore_errors=true) source,
-         json_each(source.json, '$.conversations') entry
-),
-latest_raw AS (
-    SELECT entry.key as workspace_path, json_extract_string(entry.value, '$') as session
-    FROM read_json_objects({metadata_expr}, format='auto', ignore_errors=true) source,
-         json_each(source.json) entry
-    WHERE json_type(entry.value) = 'VARCHAR'
-),
-metadata AS (
-    SELECT session, workspace_path FROM (
-        SELECT
-            json_extract_string(conversation, '$.summary.ID') as session,
-            regexp_replace(
-                json_extract_string(conversation, '$.summary.WorkspaceURIs[0]'),
-                '^file://', ''
-            ) as workspace_path,
-            0 as source_rank
-        FROM metadata_raw
-        UNION ALL
-        SELECT session, workspace_path, 1 FROM latest_raw
-    )
-    WHERE session IS NOT NULL
-    QUALIFY row_number() OVER (
-        PARTITION BY session ORDER BY workspace_path IS NOT NULL DESC, source_rank
-    ) = 1
-),
-"""
-    else:
-        metadata_cte = """
-metadata AS (
-    SELECT NULL::VARCHAR as session, NULL::VARCHAR as workspace_path WHERE false
-),
-"""
-
+    metadata_cte = _agy_metadata_cte(metadata_expr)
     models_cte = (
         f"conversation_models AS (SELECT session, model FROM {models_table}),"
         if models_table else
@@ -2145,6 +2158,13 @@ def scan_source_files() -> tuple[dict[str, SourceSnapshot], int, float]:
                     wal = path.with_name(path.name + "-wal")
                     if wal.exists():
                         stats.append(wal.stat())
+                if tool == "Agy":
+                    # A session's model and exact usage come from its conversation
+                    # database, so a change there changes the transcript's rows.
+                    database = path.parents[4] / "conversations" / f"{path.parents[2].name}.db"
+                    stats += [extra.stat() for extra in
+                              (database, database.with_name(database.name + "-wal"))
+                              if extra.exists()]
                 files[path.as_posix()] = SourceSnapshot(
                     tool=tool,
                     mtime_ns=max(stat.st_mtime_ns for stat in stats),
@@ -2166,10 +2186,11 @@ def sources_mtime() -> tuple[float, int, int, float]:
     return newest, len(files), dir_count, elapsed
 
 
-def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str,
-                                dict[str, ReadPosition], set[str] | None] | None:
-    """The cache's version, known files, pricing basis, read positions, and the known files
-    the scan before it did not find, or None when the cache did not record them."""
+def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str, dict[str, ReadPosition],
+                                set[str] | None, dict[str, str | None] | None] | None:
+    """The cache's version, known files, pricing basis, read positions, the known files the
+    scan before it did not find, and the Antigravity session workspaces its rows used, or
+    None when the cache did not record them."""
     if not CACHE_META_FILE.exists():
         return None
     try:
@@ -2199,9 +2220,13 @@ def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str,
             for path, position in data.get("positions", {}).items()
         }
         missing = set(map(str, data["missing"])) if "missing" in data else None
-    except (KeyError, TypeError, ValueError):
+        workspaces = ({str(session): None if workspace is None else str(workspace)
+                       for session, workspace in data["agy_workspaces"].items()}
+                      if "agy_workspaces" in data else None)
+    except (KeyError, TypeError, ValueError, AttributeError):
         return None
-    return version, files, str(data.get("pricing_basis", "")), positions, missing
+    return (version, files, str(data.get("pricing_basis", "")), positions, missing,
+            workspaces)
 
 
 def _cache_file_stamp() -> dict[str, int] | None:
@@ -2212,8 +2237,9 @@ def _cache_file_stamp() -> dict[str, int] | None:
     return {"size": status.st_size, "mtime_ns": status.st_mtime_ns}
 
 
-def _write_cache_meta(files: dict[str, SourceSnapshot],
-                      positions: dict[str, ReadPosition], missing: Iterable[str] = ()) -> None:
+def _write_cache_meta(files: dict[str, SourceSnapshot], positions: dict[str, ReadPosition],
+                      missing: Iterable[str] = (),
+                      agy_workspaces: dict[str, str | None] | None = None) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": CACHE_SCHEMA_VERSION,
@@ -2222,6 +2248,7 @@ def _write_cache_meta(files: dict[str, SourceSnapshot],
         "files": {path: meta.to_json() for path, meta in sorted(files.items())},
         "positions": {path: position.to_json() for path, position in sorted(positions.items())},
         "missing": sorted(missing),
+        "agy_workspaces": dict(sorted((agy_workspaces or {}).items())),
     }
     # Written whole and renamed into place, so a stopped run leaves the old manifest.
     staged = CACHE_META_FILE.with_name(CACHE_META_FILE.name + ".tmp")
@@ -2344,29 +2371,17 @@ def _build_source_sql(db: duckdb.DuckDBPyConnection,
     return parts
 
 
-def _expand_dependency_changes(
-        files: dict[str, SourceSnapshot],
-        changed: list[str],
-) -> list[str]:
-    dependencies = [files.get(path) for path in changed]
-    if any(snapshot and snapshot.tool == AGY_METADATA_TOOL for snapshot in dependencies):
-        changed = [
-            *changed,
-            *(path for path, snapshot in files.items() if snapshot.tool == "Agy"),
-        ]
-    return sorted(set(changed))
-
-
 def _write_cache(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot],
                  positions: dict[str, ReadPosition], timer: DebugTimer, action: str,
-                 detail: str = "", missing: Iterable[str] = ()) -> int:
+                 detail: str = "", missing: Iterable[str] = (),
+                 agy_workspaces: dict[str, str | None] | None = None) -> int:
     with timer.span("count token rows"):
         row_count = db.sql("SELECT count(*) FROM tokens").fetchall()[0][0]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     with timer.span("write parquet cache", CACHE_FILE.as_posix()):
         db.execute(f"COPY tokens TO '{CACHE_FILE.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
     with timer.span("write cache manifest", CACHE_META_FILE.as_posix()):
-        _write_cache_meta(files, positions, missing)
+        _write_cache_meta(files, positions, missing, agy_workspaces)
     detail_part = f"{detail}; " if detail else ""
     print(f"  {action}: {detail_part}{row_count} rows → {CACHE_FILE}", file=sys.stderr)
     return row_count
@@ -2681,6 +2696,19 @@ def _deduplicate_aop(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> None:
         """)
 
 
+def _agy_transcripts_to_reread(files: dict[str, SourceSnapshot],
+                               cached: dict[str, str | None] | None,
+                               current: dict[str, str | None]) -> list[str]:
+    """The transcripts of sessions the metadata now lists with another workspace or newly
+    lists, every transcript when the cache recorded no metadata. A session the metadata no
+    longer lists is not read again, which would drop its rows."""
+    sessions = None if cached is None else {
+        session for session, workspace in current.items()
+        if session not in cached or cached[session] != workspace}
+    return [path for path, snapshot in files.items() if snapshot.tool == "Agy"
+            and (sessions is None or Path(path).parents[2].name in sessions)]
+
+
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # The harnesses whose native logs an AOP run of the same session replaces; each puts the
 # session id in its log's path.
@@ -2846,6 +2874,8 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
     files, dir_count, scan_seconds = scan_source_files()
     timer.record("scan source mtimes", scan_seconds,
                  f"{len(files)} files in {dir_count} dirs")
+    with timer.span("read Antigravity metadata"):
+        agy_workspaces = _agy_session_workspaces(db)
 
     meta = _load_cache_meta()
     positions = dict(meta[3]) if meta else {}
@@ -2865,7 +2895,7 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
     def rebuild(detail: str = "") -> None:
         unread = _rebuild_tokens(db, files, timer)
         _write_cache(db, known(unread), _positions_after_full_read(files), timer,
-                     "rebuilt cache", with_missing(detail), missing)
+                     "rebuilt cache", with_missing(detail), missing, agy_workspaces)
 
     def known(unread: set[str]) -> dict[str, SourceSnapshot]:
         # Files a scan no longer finds, or could not read, stay known with their last
@@ -2883,14 +2913,16 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
     newest_source = max((meta.mtime_ns / 1e9 for meta in files.values()), default=0.0)
 
     if CACHE_FILE.exists() and meta and meta[0] == CACHE_SCHEMA_VERSION:
-        _, cached_files, cached_basis, _, _ = meta
+        _, cached_files, cached_basis, _, _, cached_workspaces = meta
         # Price data changed since the cache was written: reprice every row.
         reprice = cached_basis != cache_pricing_key()
         changed = sorted(
             path for path, snapshot in files.items()
             if cached_files.get(path) != snapshot
         )
-        changed = _expand_dependency_changes(files, changed)
+        # A session's rows also depend on the workspace Antigravity's metadata gives it.
+        changed = sorted({*changed, *_agy_transcripts_to_reread(files, cached_workspaces,
+                                                                agy_workspaces)})
         if not changed:
             with timer.span("load parquet cache", CACHE_FILE.as_posix()):
                 db.execute(f"CREATE TABLE tokens AS FROM '{CACHE_FILE.as_posix()}'")
@@ -2898,7 +2930,7 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
                 with timer.span("reprice rows", pricing_basis()):
                     price_tokens(db, all_rows=True)
                 _write_cache(db, known(set()), positions, timer, "repriced cache",
-                             with_missing(pricing_basis()), missing)
+                             with_missing(pricing_basis()), missing, agy_workspaces)
                 return
             print("  (cached)", file=sys.stderr)
             timer.note(
@@ -2946,6 +2978,7 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
             "updated cache",
             with_missing(f"{len(changed)} changed"),
             missing,
+            agy_workspaces,
         )
         return
 

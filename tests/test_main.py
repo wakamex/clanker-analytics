@@ -3069,6 +3069,69 @@ class TestDebugHooks(Case):
         assert db2.sql("SELECT project_path FROM tokens").fetchall()[0][0] == "/code/two"
         assert any(sample.label == "append changed files" for sample in timer.samples)
 
+    def test_agy_reads_again_only_the_sessions_whose_metadata_or_database_changed(self):
+        brain = self.tmp_path / "antigravity-cli" / "brain"
+        sessions = [f"{digit}1111111-2222-3333-4444-555555555555" for digit in "123"]
+        for session in sessions:
+            transcript = brain / session / ".system_generated" / "logs" / "transcript_full.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text(json.dumps({
+                "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+                "status": "DONE", "created_at": "2026-08-14T12:00:00Z", "content": "abcdefgh",
+            }) + "\n")
+        conversations = self.tmp_path / "antigravity-cli" / "conversations"
+        conversations.mkdir()
+        metadata = self.tmp_path / "antigravity-cli" / "cache" / "conversation_metadata.json"
+        metadata.parent.mkdir()
+
+        def write_metadata(workspaces):
+            metadata.write_text(json.dumps({"conversations": {session: {"summary": {
+                "ID": session, "WorkspaceURIs": [f"file://{workspace}"]}}
+                for session, workspace in workspaces.items()}}))
+            stat = metadata.stat()
+            os.utime(metadata, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+
+        cache_dir = self.tmp_path / "clanker-cache"
+        self.monkeypatch.setattr(main_mod, "CACHE_DIR", cache_dir)
+        self.monkeypatch.setattr(main_mod, "CACHE_FILE", cache_dir / "tokens.parquet")
+        self.monkeypatch.setattr(main_mod, "CACHE_META_FILE", cache_dir / "tokens-meta.json")
+        self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
+            ("Agy", brain, "*/.system_generated/logs/transcript_full.jsonl"),
+            (main_mod.AGY_METADATA_TOOL, metadata.parent, "conversation_metadata.json"),
+        ])
+        self.monkeypatch.setattr(main_mod, "SOURCES", {"agy": ("Agy", main_mod._agy_sql)})
+        self.monkeypatch.setattr(main_mod, "_agy_metadata_paths", lambda: [metadata.as_posix()])
+        self.monkeypatch.setattr(main_mod, "_WSL_HOMES", [])
+
+        def load():
+            db = duckdb.connect()
+            register_macros(db)
+            timer = main_mod.DebugTimer(True)
+            with mock.patch("sys.stderr"):
+                main_mod.load_tokens(db, refresh=False, timing=timer)
+            appended = [sample.detail for sample in timer.samples
+                        if sample.label == "append changed files"]
+            projects = dict(db.sql("SELECT session, project_path FROM tokens").fetchall())
+            return appended, projects
+
+        write_metadata(dict(zip(sessions, ["/code/one", "/code/two", "/code/three"])))
+        _, projects = load()
+        assert projects == dict(zip(sessions, ["/code/one", "/code/two", "/code/three"]))
+
+        # Only the session whose workspace changed is read again, with the metadata file
+        # itself; the session the metadata no longer lists keeps its rows.
+        write_metadata({sessions[0]: "/code/one", sessions[1]: "/code/moved"})
+        appended, projects = load()
+        assert appended == ["2 files"]
+        assert projects == dict(zip(sessions, ["/code/one", "/code/moved", "/code/three"]))
+
+        # A session's conversation database is part of its transcript's state.
+        (conversations / f"{sessions[0]}.db").write_bytes(b"")
+        appended, _ = load()
+        assert appended == ["1 files"]
+        appended, _ = load()
+        assert appended == []
+
     def test_claude_projects_are_named_after_the_launch_directory(self):
         db = duckdb.connect()
         db.execute(f"CREATE TABLE tokens ({main_mod.TOKEN_SCHEMA})")
