@@ -2176,6 +2176,11 @@ def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str,
         data = json.loads(CACHE_META_FILE.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+    # A manifest describes the parquet written just before it. When a run stopped between
+    # the two writes, the parquet holds rows read past the manifest's positions, and reading
+    # on from those positions would count them twice, so the cache is rebuilt instead.
+    if "parquet" in data and data["parquet"] != _cache_file_stamp():
+        return None
 
     try:
         version = int(data.get("version", 0))
@@ -2199,17 +2204,29 @@ def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str,
     return version, files, str(data.get("pricing_basis", "")), positions, missing
 
 
+def _cache_file_stamp() -> dict[str, int] | None:
+    try:
+        status = CACHE_FILE.stat()
+    except OSError:
+        return None
+    return {"size": status.st_size, "mtime_ns": status.st_mtime_ns}
+
+
 def _write_cache_meta(files: dict[str, SourceSnapshot],
                       positions: dict[str, ReadPosition], missing: Iterable[str] = ()) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": CACHE_SCHEMA_VERSION,
         "pricing_basis": cache_pricing_key(),
+        "parquet": _cache_file_stamp(),
         "files": {path: meta.to_json() for path, meta in sorted(files.items())},
         "positions": {path: position.to_json() for path, position in sorted(positions.items())},
         "missing": sorted(missing),
     }
-    CACHE_META_FILE.write_text(json.dumps(payload, separators=(",", ":")))
+    # Written whole and renamed into place, so a stopped run leaves the old manifest.
+    staged = CACHE_META_FILE.with_name(CACHE_META_FILE.name + ".tmp")
+    staged.write_text(json.dumps(payload, separators=(",", ":")))
+    os.replace(staged, CACHE_META_FILE)
 
 
 def _empty_tokens_table(db: duckdb.DuckDBPyConnection) -> None:
@@ -2348,7 +2365,8 @@ def _write_cache(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot]
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     with timer.span("write parquet cache", CACHE_FILE.as_posix()):
         db.execute(f"COPY tokens TO '{CACHE_FILE.as_posix()}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-    _write_cache_meta(files, positions, missing)
+    with timer.span("write cache manifest", CACHE_META_FILE.as_posix()):
+        _write_cache_meta(files, positions, missing)
     detail_part = f"{detail}; " if detail else ""
     print(f"  {action}: {detail_part}{row_count} rows → {CACHE_FILE}", file=sys.stderr)
     return row_count

@@ -2460,6 +2460,26 @@ class TestAppendOnlyLogs(Case):
         assert len(self.load()[0]) == 2
         assert len(self.load(refresh=True)[0]) == 2
 
+    def test_a_manifest_older_than_its_parquet_rebuilds_instead_of_counting_twice(self):
+        self.codex.write_text(
+            _codex_line("2026-10-08T10:00:00Z", "session_meta",
+                        {"id": "019fd3f1-91fd-7902-8893-028d79084e33", "cwd": "/code/beta"})
+            + _codex_line("2026-10-08T10:00:01Z", "turn_context", {"model": "gpt-5.5"})
+            + _codex_tokens("2026-10-08T10:00:20Z", 100, 100))
+        self.load()
+        old_manifest = main_mod.CACHE_META_FILE.read_bytes()
+        self.append(self.codex, _codex_tokens("2026-10-08T10:01:20Z", 250, 150))
+        assert len(self.load()[0]) == 2
+        # A run stopped after writing the parquet but before its manifest: the parquet holds
+        # the second request, and the manifest's position predates it.
+        main_mod.CACHE_META_FILE.write_bytes(old_manifest)
+        self.append(self.codex, _codex_tokens("2026-10-08T10:02:20Z", 400, 150))
+        rows, timer = self.load()
+        assert len(rows) == 3
+        assert rows == self.rebuilt_rows()
+        assert "build tokens table" in {sample.label for sample in timer.samples}
+        assert not main_mod.CACHE_META_FILE.with_name("tokens-meta.json.tmp").exists()
+
     def test_a_changed_aop_result_releases_its_native_session_without_a_rebuild(self):
         archive = self.tmp_path / "aop-results"
         archive.mkdir()
