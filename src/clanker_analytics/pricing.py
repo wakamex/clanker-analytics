@@ -166,6 +166,9 @@ def _price_rows(rows: list[tuple], today: datetime) -> Iterator[tuple]:
         yield rowid, historical, current, estimated_from, *parts
 
 
+PRICE_BATCH = 100_000
+
+
 def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
     """Price unpriced rows, or every row, at the rates in effect when each request ran
     (api_cost_usd) and at today's price list (current_api_cost_usd).
@@ -182,19 +185,25 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
         if column not in columns:
             db.execute(f"ALTER TABLE tokens ADD COLUMN {column} {kind}")
     selected = "true" if all_rows else "pricing IS NULL"
-    rows = db.execute(f"""
+    db.execute(f"""
         SELECT rowid, tool, model, timestamp::VARCHAR, date::VARCHAR, input_tokens,
                output_tokens, cache_write_tokens, cache_read_tokens, cache_write_1h_tokens
         FROM tokens WHERE {selected}
-    """).fetchall()
+    """)
     # Pricing in Python and loading the results as CSV is far faster than a per-row
-    # DuckDB Python function.
-    if not rows:
-        return
+    # DuckDB Python function. Rows are fetched in batches, since all of them as Python
+    # tuples take gigabytes outside DuckDB's memory limit.
+    today = datetime.now(timezone.utc)
+    priced = 0
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "prices.csv"
         with path.open("w", newline="") as stream:
-            csv.writer(stream).writerows(_price_rows(rows, datetime.now(timezone.utc)))
+            writer = csv.writer(stream)
+            while rows := db.fetchmany(PRICE_BATCH):
+                writer.writerows(_price_rows(rows, today))
+                priced += len(rows)
+        if not priced:
+            return
         db.execute(f"""
             UPDATE tokens SET api_cost_usd = prices.historical,
                               current_api_cost_usd = prices.current,

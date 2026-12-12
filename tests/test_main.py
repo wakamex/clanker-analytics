@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1897,8 +1898,13 @@ class TestCostCalculation(Case):
     def test_current_prices_reprice_every_row(self):
         db = _make_db(("Codex", "p", "s", "2026-08-20", "gpt-5.6-sol", 1000, 100, 0, 0, 1100))
 
-        current = db.sql("SELECT sum(current_api_cost_usd) FROM tokens").fetchall()[0][0]
-        assert current == approx((1000 * 4 + 100 * 20) / 1e6)
+        historical, current = db.sql(
+            "SELECT sum(api_cost_usd), sum(current_api_cost_usd) FROM tokens").fetchall()[0]
+        # GPT-5.6 Sol cost $5/$30 per million input/output tokens when the request ran.
+        assert historical == approx((1000 * 5 + 100 * 30) / 1e6)
+        assert current == approx(model_prices.cost(
+            "gpt-5.6-sol", provider="openai", at="2026-08-20",
+            prices_at=datetime.now(timezone.utc), input_tokens=1000, output_tokens=100))
 
     def test_deepseek_peak_hours_use_the_request_time(self):
         peak = ("DeepSeek Harness", "p", "s", "2026-09-30", "deepseek-flash",
