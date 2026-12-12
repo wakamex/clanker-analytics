@@ -2795,8 +2795,39 @@ def _read_changed_files(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSn
                 if mirror.stat().st_size:
                     staged[mirror.as_posix()] = snapshot
                     real_paths[mirror.as_posix()] = path
+        _keep_run_attribution(db, list(files))
         _delete_source_files(db, [*others, *from_start], timer)
         _append_source_files(db, {**others, **staged}, timer, real_paths)
+        _restore_run_attribution(db)
+
+
+# A native log in an AOP state root took its run's project from the run's AOP rows, which
+# the dedup then dropped, so rows read from it again take the project its rows had.
+def _keep_run_attribution(db: duckdb.DuckDBPyConnection, paths: list[str]) -> None:
+    _path_table(db, "changed_sources", paths)
+    db.execute(f"""
+        CREATE OR REPLACE TEMP TABLE run_attribution AS
+        SELECT tool, session, any_value(project) AS project,
+               any_value(project_path) AS project_path,
+               any_value(execution_type) AS execution_type
+        FROM tokens
+        WHERE coalesce(source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
+          AND session IS NOT NULL
+          AND source_file IN (SELECT path FROM changed_sources)
+        GROUP BY ALL
+    """)
+    db.execute("DROP TABLE changed_sources")
+
+
+def _restore_run_attribution(db: duckdb.DuckDBPyConnection) -> None:
+    db.execute(f"""
+        UPDATE tokens SET project = run.project, project_path = run.project_path,
+                          execution_type = run.execution_type
+        FROM run_attribution AS run
+        WHERE coalesce(tokens.source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
+          AND tokens.tool = run.tool AND tokens.session = run.session
+    """)
+    db.execute("DROP TABLE run_attribution")
 
 
 # DuckDB's own default is 80% of the machine's memory, which a shared host cannot spare.

@@ -1472,6 +1472,38 @@ class TestAOPSourceLoader(Case):
             (project[0][0], "native")]
         assert project[0][0] == "concord"
 
+    def test_a_state_root_log_read_again_keeps_its_runs_project(self):
+        session = "11111111-2222-3333-4444-555555555555"
+        transcript = (self.tmp_path / "proj" / ".aop" / "provider-state" / "task" / "agy"
+                      / "gemini" / "antigravity-cli" / "brain" / session / ".system_generated"
+                      / "logs" / "transcript_full.jsonl")
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-08-14T12:00:00Z", "content": "abcdefgh"}) + "\n")
+        self.monkeypatch.setattr(main_mod, "SOURCES", {"agy": ("Agy", main_mod._agy_sql)})
+        self.monkeypatch.setattr(main_mod, "_agy_metadata_paths", lambda: [])
+        self.monkeypatch.setattr(main_mod, "CACHE_DIR", self.tmp_path / "cache")
+        db = duckdb.connect()
+        register_macros(db)
+        db.execute(f"CREATE TABLE tokens ({main_mod.TOKEN_SCHEMA})")
+        # The run's rows as an earlier update left them: attributed to the run's worktree,
+        # with the run's AOP rows already dropped.
+        db.execute("""
+            INSERT INTO tokens (tool, session, project, project_path, execution_type,
+                                total_tokens, source_kind, source_file)
+            VALUES ('Agy', ?, 'proj', '/code/proj/.aop/worktrees/task', 'subagent', 2,
+                    'native', ?)
+        """, [session, transcript.as_posix()])
+        status = transcript.stat()
+        main_mod._read_changed_files(
+            db, {transcript.as_posix(): main_mod.SourceSnapshot("Agy", status.st_mtime_ns,
+                                                                status.st_size)},
+            {}, main_mod.DebugTimer(False))
+
+        assert db.sql("SELECT project, project_path, execution_type FROM tokens").fetchall() == [
+            ("proj", "/code/proj/.aop/worktrees/task", "subagent")]
+
     def test_finds_claude_and_antigravity_homes_in_the_state_roots_aop_lists(self):
         results = self.tmp_path / "state" / "aop" / "results"
         results.mkdir(parents=True)
