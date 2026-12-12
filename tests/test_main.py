@@ -2460,6 +2460,34 @@ class TestAppendOnlyLogs(Case):
         assert len(self.load()[0]) == 2
         assert len(self.load(refresh=True)[0]) == 2
 
+    def test_a_changed_aop_result_releases_its_native_session_without_a_rebuild(self):
+        archive = self.tmp_path / "aop-results"
+        archive.mkdir()
+        self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
+            ("Codex", self.tmp_path / "codex", "*.jsonl"),
+            (main_mod.AOP_RESULT_TOOL, archive, ""),
+        ])
+        session = "019fd3f1-91fd-7902-8893-028d79084e33"
+        self.codex.write_text(
+            _codex_line("2026-10-08T10:00:00Z", "session_meta", {"id": session, "cwd": "/code/beta"})
+            + _codex_line("2026-10-08T10:00:01Z", "turn_context", {"model": "gpt-5.5"})
+            + _codex_tokens("2026-10-08T10:00:20Z", 100, 100)
+            + _codex_tokens("2026-10-08T10:01:20Z", 250, 150))
+        result = archive / "run-1.json"
+        _write_aop_result(result, session_id=session, state_root=self.tmp_path / "beta" / ".aop")
+        rows, _ = self.load()
+        # The AOP run replaces its session's native rows.
+        assert [row[0] for row in rows] == ["Codex"] and len(rows) == 1
+
+        # AOP rewrites the result without usage, so the native rows count again.
+        record = json.loads(result.read_text())
+        record["accounting_status"] = "unavailable"
+        result.write_text(json.dumps(record))
+        updated, timer = self.load()
+
+        assert len(updated) == 2 and updated == self.rebuilt_rows()
+        assert not any("rebuild" in note for note in timer.notes)
+
     def test_codex_log_compressed_in_place_counts_once(self):
         self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
             ("Codex", self.tmp_path / "codex", "*.jsonl"),
@@ -3102,20 +3130,24 @@ class TestDebugHooks(Case):
         assert [len(batch.get(main_mod.AOP_RESULT_TOOL, [])) for batch in main_mod._source_batches(
             main_mod.scan_source_files()[0])] == [0, 2, 2, 2, 2, 2]
 
-    def test_codex_logs_are_read_in_batches_by_size(self):
-        self.monkeypatch.setattr(main_mod, "CODEX_BATCH_BYTES", 100)
+    def test_claude_and_codex_logs_are_read_in_batches_by_size(self):
+        self.monkeypatch.setattr(main_mod, "LOG_BATCH_BYTES", {"Claude Code": 100, "Codex": 100})
         files = {f"/logs/{name}.jsonl": main_mod.SourceSnapshot("Codex", 0, size)
                  for name, size in (("a", 60), ("b", 30), ("c", 30), ("d", 500), ("e", 10))}
-        files["/logs/claude.jsonl"] = main_mod.SourceSnapshot("Claude Code", 0, 500)
+        files.update({f"/claude/{name}.jsonl": main_mod.SourceSnapshot("Claude Code", 0, size)
+                      for name, size in (("x", 70), ("y", 70))})
+        files["/gemini/chat.json"] = main_mod.SourceSnapshot("Gemini", 0, 500)
 
         batches = main_mod._source_batches(files)
 
         # A log larger than the limit gets a batch of its own.
-        assert [batch["Codex"] for batch in batches[1:]] == [
+        assert batches[0]["Gemini"] == ["/gemini/chat.json"]
+        assert "Claude Code" not in batches[0] and "Codex" not in batches[0]
+        assert [batch.get("Claude Code") for batch in batches[1:3]] == [
+            ["/claude/x.jsonl"], ["/claude/y.jsonl"]]
+        assert [batch["Codex"] for batch in batches[3:]] == [
             ["/logs/a.jsonl", "/logs/b.jsonl"], ["/logs/c.jsonl"], ["/logs/d.jsonl"],
             ["/logs/e.jsonl"]]
-        assert batches[0]["Claude Code"] == ["/logs/claude.jsonl"]
-        assert "Codex" not in batches[0]
 
     def test_aop_cache_appends_new_resume_result(self):
         tmp_path = self.tmp_path
@@ -3327,6 +3359,25 @@ class TestCLI(Case):
         )
         assert result.returncode == 0
         assert "0." in result.stdout  # version number present
+
+    def test_memory_limit_defaults_and_follows_the_environment(self):
+        with mock.patch.dict(os.environ, {"CLANKER_ANALYTICS_MEMORY_LIMIT": ""}):
+            db = main_mod.connect_duckdb()
+            assert db.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "7.4 GiB"
+        with mock.patch.dict(os.environ, {"CLANKER_ANALYTICS_MEMORY_LIMIT": "3GB"}):
+            db = main_mod.connect_duckdb()
+            assert db.execute("SELECT current_setting('memory_limit')").fetchone()[0] == "2.7 GiB"
+
+    def test_running_out_of_memory_names_the_limit_setting(self):
+        def run_out(args, timer):
+            db = main_mod.connect_duckdb()
+            db.execute("SELECT list(range) FROM range(50000000) GROUP BY range % 3").fetchall()
+
+        with (mock.patch.dict(os.environ, {"CLANKER_ANALYTICS_MEMORY_LIMIT": "32MB"}),
+              mock.patch.object(main_mod, "_run", run_out),
+              raises(SystemExit, match="ran out of memory under its 32MB limit.*"
+                                       "CLANKER_ANALYTICS_MEMORY_LIMIT=12GB")):
+            main_mod.main(["sql", "SELECT 1"])
 
 
 class TestPlanSettings(Case):

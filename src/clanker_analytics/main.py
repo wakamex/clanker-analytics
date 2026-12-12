@@ -832,6 +832,40 @@ def _load_agy_models(db: duckdb.DuckDBPyConnection, transcript_paths: list[str])
         insert_rows(db, AGY_USAGE_TABLE, usage_rows)
 
 
+# Where Antigravity logs have recorded each count of a model call's usage, in order of
+# preference.
+AGY_EXACT_USAGE_PATHS = {
+    "exact_input_raw": ["$.usageMetadata.promptTokenCount", "$.usage_metadata.prompt_token_count",
+                        "$.usage.prompt_tokens", "$.usage.input_tokens", "$.usage.inputTokens"],
+    "exact_cache": ["$.usageMetadata.cachedContentTokenCount",
+                    "$.usage_metadata.cached_content_token_count",
+                    "$.usage.cache_read_tokens", "$.usage.cached_input_tokens"],
+    "exact_output_raw": ["$.usageMetadata.candidatesTokenCount",
+                         "$.usage_metadata.candidates_token_count", "$.usage.completion_tokens",
+                         "$.usage.output_tokens", "$.usage.outputTokens"],
+    "exact_thinking": ["$.usageMetadata.thoughtsTokenCount",
+                       "$.usage_metadata.thoughts_token_count"],
+    "exact_total": ["$.usageMetadata.totalTokenCount", "$.usage_metadata.total_token_count",
+                    "$.usage.total_tokens", "$.usage.totalTokens"],
+}
+
+
+def _agy_exact_usage_sql() -> tuple[str, str]:
+    """SQL that extracts every usage path from a line at once, and the columns that pick
+    each count's first recorded path. Each json_extract_string call parses the line again,
+    and DuckDB's memory while scanning logs grows with the number of calls: one call per
+    path put a 120 MB batch of transcripts over a 4 GB limit."""
+    paths = [path for column in AGY_EXACT_USAGE_PATHS.values() for path in column]
+    values = ("json_extract_string(event_json, ["
+              + ", ".join(map(_sql_literal, paths)) + "]) as usage_values")
+    columns, index = [], 1
+    for name, column in AGY_EXACT_USAGE_PATHS.items():
+        picks = ", ".join(f"usage_values[{index + k}]" for k in range(len(column)))
+        columns.append(f"        try_cast(coalesce({picks}) as BIGINT) as {name},")
+        index += len(column)
+    return values, "\n".join(columns)
+
+
 def _agy_sql(source_expr: str, metadata_expr: str | None = None,
              models_table: str | None = None, usage_table: str | None = None) -> str:
     """Load top-level Antigravity sessions with each model call's usage.
@@ -891,6 +925,7 @@ metadata AS (
         if models_table else
         "conversation_models AS (SELECT NULL::VARCHAR as session, NULL::VARCHAR as model WHERE false),"
     )
+    exact_values, exact_columns = _agy_exact_usage_sql()
     usage_cte = (
         f"generation_usage AS (SELECT * FROM {usage_table}),"
         if usage_table else
@@ -924,41 +959,12 @@ events AS (
             json_extract_string(event_json, '$.modelVersion'),
             json_extract_string(event_json, '$.usageMetadata.model')
         ) as model,
-        try_cast(coalesce(
-            json_extract_string(event_json, '$.usageMetadata.promptTokenCount'),
-            json_extract_string(event_json, '$.usage_metadata.prompt_token_count'),
-            json_extract_string(event_json, '$.usage.prompt_tokens'),
-            json_extract_string(event_json, '$.usage.input_tokens'),
-            json_extract_string(event_json, '$.usage.inputTokens')
-        ) as BIGINT) as exact_input_raw,
-        try_cast(coalesce(
-            json_extract_string(event_json, '$.usageMetadata.cachedContentTokenCount'),
-            json_extract_string(event_json, '$.usage_metadata.cached_content_token_count'),
-            json_extract_string(event_json, '$.usage.cache_read_tokens'),
-            json_extract_string(event_json, '$.usage.cached_input_tokens')
-        ) as BIGINT) as exact_cache,
-        try_cast(coalesce(
-            json_extract_string(event_json, '$.usageMetadata.candidatesTokenCount'),
-            json_extract_string(event_json, '$.usage_metadata.candidates_token_count'),
-            json_extract_string(event_json, '$.usage.completion_tokens'),
-            json_extract_string(event_json, '$.usage.output_tokens'),
-            json_extract_string(event_json, '$.usage.outputTokens')
-        ) as BIGINT) as exact_output_raw,
-        try_cast(coalesce(
-            json_extract_string(event_json, '$.usageMetadata.thoughtsTokenCount'),
-            json_extract_string(event_json, '$.usage_metadata.thoughts_token_count')
-        ) as BIGINT) as exact_thinking,
-        try_cast(coalesce(
-            json_extract_string(event_json, '$.usageMetadata.totalTokenCount'),
-            json_extract_string(event_json, '$.usage_metadata.total_token_count'),
-            json_extract_string(event_json, '$.usage.total_tokens'),
-            json_extract_string(event_json, '$.usage.totalTokens')
-        ) as BIGINT) as exact_total,
+{exact_columns}
         length(coalesce(json_extract_string(event_json, '$.content'), ''))
         + length(coalesce(json_extract_string(event_json, '$.thinking'), ''))
         + length(coalesce(cast(json_extract(event_json, '$.tool_calls') as VARCHAR), ''))
             as retained_chars
-    FROM raw
+    FROM (SELECT *, {exact_values} FROM raw)
 ),
 {metadata_cte}
 {models_cte}
@@ -2225,29 +2231,33 @@ def _group_files_by_tool(files: dict[str, SourceSnapshot]) -> dict[str, list[str
 
 
 AOP_BATCH = 5000
-CODEX_BATCH_BYTES = 2 << 30
+# The logs parsed one session at a time, so they can go in batches, and the most bytes of
+# each tool per batch. Codex logs parse at about 1.25 times their size; a few hundred MB of
+# Gemini CLI chats or Antigravity transcripts took more than 4 GB to parse at once.
+LOG_BATCH_BYTES = {"Claude Code": 2 << 30, "Codex": 2 << 30, "Gemini": 128 << 20, "Agy": 128 << 20}
 
 
 def _source_batches(files: dict[str, SourceSnapshot]) -> list[dict[str, list[str]]]:
-    """Files grouped by tool, with the two large sources split into batches to bound
-    memory. Parsing AOP results in one query takes about 110 KB per result, so they go
-    AOP_BATCH at a time. Parsing Codex logs takes about 1.25 times their size, so they go
-    in batches of up to CODEX_BATCH_BYTES; each log is parsed independently of the rest.
+    """Files grouped by tool, with the large sources split into batches to bound memory.
+    Parsing AOP results in one query takes about 110 KB per result, so they go AOP_BATCH
+    at a time; the logs of LOG_BATCH_BYTES go in batches of up to that many bytes.
     """
     grouped = _group_files_by_tool(files)
     aop = grouped.pop(AOP_RESULT_TOOL, [])
+    logs_by_tool = {tool: grouped.pop(tool, []) for tool in LOG_BATCH_BYTES}
     batches = [grouped, *({AOP_RESULT_TOOL: aop[start:start + AOP_BATCH]}
                           for start in range(0, len(aop), AOP_BATCH))]
-    logs: list[str] = []
-    size = 0
-    for path in grouped.pop("Codex", []):
-        if logs and size + files[path].size > CODEX_BATCH_BYTES:
-            batches.append({"Codex": logs})
-            logs, size = [], 0
-        logs.append(path)
-        size += files[path].size
-    if logs:
-        batches.append({"Codex": logs})
+    for tool, paths in logs_by_tool.items():
+        logs: list[str] = []
+        size = 0
+        for path in paths:
+            if logs and size + files[path].size > LOG_BATCH_BYTES[tool]:
+                batches.append({tool: logs})
+                logs, size = [], 0
+            logs.append(path)
+            size += files[path].size
+        if logs:
+            batches.append({tool: logs})
     return batches
 
 
@@ -2269,13 +2279,19 @@ def _skipping_deleted(read, grouped: dict[str, list[str]]):
 def _insert_source_files(db: duckdb.DuckDBPyConnection,
                          files: dict[str, SourceSnapshot]) -> None:
     def insert(grouped: dict[str, list[str]]) -> None:
-        parts = _build_source_sql(db, grouped)
-        if parts:
-            db.execute("INSERT INTO tokens BY NAME "
-                       + " UNION ALL BY NAME ".join(f"SELECT * FROM ({part})" for part in parts))
+        # One statement per source, so only one source's parse is in memory at a time.
+        for part in _build_source_sql(db, grouped):
+            db.execute(f"INSERT INTO tokens BY NAME SELECT * FROM ({part})")
 
-    for grouped in _source_batches(files):
-        _skipping_deleted(insert, grouped)
+    # Each thread scanning logs holds read buffers that cannot spill to disk, so a full
+    # build on many cores ran out of memory; parsing gains little from more threads.
+    threads = db.execute("SELECT current_setting('threads')").fetchone()[0]
+    db.execute(f"SET threads = {min(threads, SOURCE_READ_THREADS)}")
+    try:
+        for grouped in _source_batches(files):
+            _skipping_deleted(insert, grouped)
+    finally:
+        db.execute(f"SET threads = {threads}")
 
 
 def _build_source_sql(db: duckdb.DuckDBPyConnection,
@@ -2647,15 +2663,31 @@ def _deduplicate_aop(db: duckdb.DuckDBPyConnection, timer: DebugTimer) -> None:
         """)
 
 
-def _aop_change_requires_rebuild(
-    cached_files: dict[str, SourceSnapshot], changed: list[str]
-) -> bool:
-    """A changed retained result may release a previously shadowed native session."""
-    return any(
-        cached_files.get(path)
-        and cached_files[path].tool == AOP_RESULT_TOOL
-        for path in changed
-    )
+SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The harnesses whose native logs an AOP run of the same session replaces; each puts the
+# session id in its log's path.
+SESSION_LOG_TOOLS = ("Claude Code", "Codex", "Agy")
+
+
+def _native_logs_of_aop_sessions(files: dict[str, SourceSnapshot],
+                                 cached_files: dict[str, SourceSnapshot],
+                                 changed: list[str]) -> list[str]:
+    """The native logs of the sessions of changed, already cached AOP results."""
+    sessions = set()
+    for path in changed:
+        if path not in cached_files or files[path].tool != AOP_RESULT_TOOL:
+            continue
+        try:
+            result = json.loads(Path(path).read_text())
+        except (OSError, ValueError):
+            continue
+        sessions.update(value for value in (result.get("session_id"), result.get("run_id"))
+                        if isinstance(value, str) and value)
+    if not sessions:
+        return []
+    return [path for path, snapshot in files.items()
+            if snapshot.tool in SESSION_LOG_TOOLS
+            and not sessions.isdisjoint(SESSION_ID.findall(path))]
 
 
 def _delete_source_files(db: duckdb.DuckDBPyConnection, paths: list[str],
@@ -2719,6 +2751,26 @@ def _read_changed_files(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSn
                     real_paths[mirror.as_posix()] = path
         _delete_source_files(db, [*others, *from_start], timer)
         _append_source_files(db, {**others, **staged}, timer, real_paths)
+
+
+# DuckDB's own default is 80% of the machine's memory, which a shared host cannot spare.
+# Past this limit DuckDB spills to disk under the cache directory, and it fails only when
+# spilling cannot help. The limit counts the buffers DuckDB reserves to read JSON logs,
+# which exceed what it uses: a full rebuild of a million logs did not fit in 4GB.
+# CLANKER_ANALYTICS_MEMORY_LIMIT sets another limit, such as 12GB.
+DEFAULT_MEMORY_LIMIT = "8GB"
+SOURCE_READ_THREADS = 4
+
+
+def memory_limit() -> str:
+    return os.environ.get("CLANKER_ANALYTICS_MEMORY_LIMIT") or DEFAULT_MEMORY_LIMIT
+
+
+def connect_duckdb() -> duckdb.DuckDBPyConnection:
+    db = duckdb.connect()
+    db.execute(f"SET memory_limit = {_sql_literal(memory_limit())}")
+    db.execute(f"SET temp_directory = {_sql_literal((CACHE_DIR / 'spill').as_posix())}")
+    return db
 
 
 def register_macros(db: duckdb.DuckDBPyConnection) -> None:
@@ -2836,10 +2888,15 @@ def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer
             )
             return
 
-        if _aop_change_requires_rebuild(cached_files, changed):
-            timer.note("retained AOP result changed; rebuilding for precedence")
-            rebuild("AOP result changed")
-            return
+        # A changed AOP result may no longer shadow its session's native logs, whose rows
+        # the dedup dropped, so those logs are read again whole with it.
+        shadowed = _native_logs_of_aop_sessions(files, cached_files, changed)
+        if shadowed:
+            timer.note(f"AOP results changed; reading {len(shadowed)} native logs of their "
+                       "sessions again")
+            for path in shadowed:
+                positions.pop(path, None)
+            changed = sorted(set(changed) | set(shadowed))
 
         with timer.span("load parquet cache", CACHE_FILE.as_posix()):
             db.execute(f"CREATE TABLE tokens AS FROM '{CACHE_FILE.as_posix()}'")
@@ -2932,7 +2989,7 @@ def _session_costs(session: str, as_json: bool, timer: DebugTimer) -> int:
     """
     with timer.span("find session files", session):
         files = _session_sources(session)
-    db = duckdb.connect()
+    db = connect_duckdb()
     _empty_tokens_table(db)
     with timer.span("read session files", f"{len(files)} files"):
         _insert_source_files(db, files)
@@ -2989,7 +3046,7 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
     if args.command == "session-costs":
         return _session_costs(args.session, args.json, timer)
 
-    db = duckdb.connect()
+    db = connect_duckdb()
     with timer.span("register macros"):
         register_macros(db)
     with timer.span("refresh prices"):
@@ -3348,6 +3405,11 @@ def main(argv: list[str] | None = None):
         if profiler:
             profiler.enable()
         return _run(args, timer)
+    except duckdb.OutOfMemoryException as error:
+        detail = str(error).splitlines()[0]
+        sys.exit(f"clanker-analytics: DuckDB ran out of memory under its {memory_limit()} limit "
+                 f"({detail}). Set CLANKER_ANALYTICS_MEMORY_LIMIT to a larger limit, such as "
+                 "CLANKER_ANALYTICS_MEMORY_LIMIT=12GB.")
     finally:
         if profiler:
             profiler.disable()
