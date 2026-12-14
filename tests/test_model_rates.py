@@ -1,4 +1,6 @@
+import io
 import math
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 
 import duckdb
@@ -118,6 +120,24 @@ class TestModelRates(Case):
                                        breaks=True)["break"]
 
         assert found["p_value"] >= 0.05
+
+    def test_a_break_names_the_models_whose_ranges_moved(self):
+        def side(low, high):
+            return {"api_usd": 50.0, "usd_per_point": (low + high) / 2,
+                    "usd_per_point_low": low, "usd_per_point_high": high}
+
+        def printed(models):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                model_rates.print_break({"from": "2026-10-05T19:39:00Z", "p_value": 0.01,
+                                         "boundaries": 100, "models": models})
+            return out.getvalue()
+
+        apart = printed([{"model": "m", "before": side(10, 12), "after": side(4, 6)}])
+        overlapping = printed([{"model": "m", "before": side(10, 40), "after": side(9, 11)}])
+
+        assert "BREAK:" in apart and "MOVED" in apart
+        assert "no single model's range moved" in overlapping and "MOVED" not in overlapping
 
     def test_units_are_cut_by_usage_and_stop_at_an_unusable_interval(self):
         at = [START + timedelta(hours=hour) for hour in range(6)]

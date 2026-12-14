@@ -634,12 +634,18 @@ def print_break(found: dict[str, Any]) -> None:
                 f" ({money(values['usd_per_point_low'], 'no rise')} to"
                 f" {money(values['usd_per_point_high'], 'unbounded')})")
 
+    moved = [model for model in found["models"] if changed({
+        "api_usd": model["before"]["api_usd"] + model["after"]["api_usd"],
+        "halves": [model["before"], model["after"]]})]
     verdict = "BREAK" if found["p_value"] < 0.05 else "no break"
+    if found["p_value"] < 0.05 and not moved:
+        # The fit as a whole changed, but no model's value is pinned down on both sides.
+        verdict += ", though no single model's range moved"
     print(f"  {verdict}: the largest change is at {found['from'][:16].replace('T', ' ')}, "
           f"p = {found['p_value']:.3f} over {found['boundaries']} boundaries tested")
     for model in found["models"]:
         print(f"    {model['model']:<26} before {side(model['before'])}, "
-              f"after {side(model['after'])}")
+              f"after {side(model['after'])}{' MOVED' if model in moved else ''}")
 
 
 def print_fit(result: dict[str, Any]) -> None:
