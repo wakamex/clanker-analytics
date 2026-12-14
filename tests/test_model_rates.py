@@ -130,6 +130,23 @@ class TestModelRates(Case):
         for at, day in zip(found, (7, 14)):
             assert abs(at - (START + timedelta(days=day))) < timedelta(hours=12)
 
+    def test_close_breaks_stay_ordered_and_apart(self):
+        rng = np.random.default_rng(4)
+        a = rng.exponential(1, (150, 2))
+        level = a @ np.array([1.0, 0.5])
+        level[60:] *= 3
+        level[85:] *= 3
+        b = level + rng.normal(0, 0.1, 150) * np.sqrt(level)
+
+        found, _ = model_rates.find_breaks(a, b, rng)
+
+        splits = [result["split"] for result in found]
+        assert splits == sorted(splits) and len(splits) == 2
+        assert all(later - earlier >= model_rates.BREAK_MIN_UNITS
+                   for earlier, later in zip([0, *splits], [*splits, 150]))
+        for result, truth in zip(found, (60, 85)):
+            assert result["earliest"] <= truth <= result["latest"]
+
     def test_finds_no_break_in_unchanged_limits(self):
         quota, tokens = self._pool()
 
@@ -140,7 +157,7 @@ class TestModelRates(Case):
 
     def test_a_break_names_the_models_whose_ranges_moved(self):
         def model(low, high):
-            return {"model": "m", "api_usd": 50.0, "usd_per_point": (low + high) / 2,
+            return {"model": "m", "api_usd": 50.0, "units": 10, "usd_per_point": (low + high) / 2,
                     "usd_per_point_low": low, "usd_per_point_high": high}
 
         def printed(before, after):

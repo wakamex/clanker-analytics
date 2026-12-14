@@ -81,6 +81,8 @@ BREAK_RANGE_LR = 7.35
 # Stretches between breaks whose overall values per point differ more than this many times
 # have units of very different sizes, and the report says to fit them apart.
 BREAK_UNIT_SPREAD = 3
+# A model counts as moved at a break only with usage in this many units on each side.
+BREAK_MOVED_UNITS = 3
 
 
 def account_readings(connection: sqlite3.Connection, provider: str, bucket_id: str,
@@ -395,8 +397,11 @@ def _stabilized(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a * weight[:, None], b * weight
 
 
-def _boundaries(n: int) -> np.ndarray:
-    return np.arange(BREAK_MIN_UNITS, n - BREAK_MIN_UNITS + 1)
+def _boundaries(n: int, p: int) -> np.ndarray:
+    """The boundaries leaving BREAK_MIN_UNITS on each side, and more than p, so each side's
+    fit has residuals."""
+    least = max(BREAK_MIN_UNITS, p + 2)
+    return np.arange(least, n - least + 1)
 
 
 def find_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> dict[str, Any] | None:
@@ -404,8 +409,8 @@ def find_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> dict[s
     short to search. Models without usage in the stretch are left out."""
     a = a[:, a.any(axis=0)]
     n, p = a.shape
-    splits = _boundaries(n)
-    if not p or not len(splits) or n <= 2 * p:
+    splits = _boundaries(n, p)
+    if not p or not len(splits):
         return None
     a, b = _stabilized(a, b)
     f, split = _largest_f(a, b, splits)
@@ -413,7 +418,7 @@ def find_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> dict[s
     # The one fit lies in every boundary's fits, so a simulated window's F is its noise's.
     reached = sum(_largest_f(a, noise, splits)[0] >= f
                   for noise in wild_noise(residuals, BREAK_DRAWS, rng))
-    return {"split": split, "p_value": (1 + reached) / (BREAK_DRAWS + 1),
+    return {"split": split, "f": f, "p_value": (1 + reached) / (BREAK_DRAWS + 1),
             "boundaries": len(splits)}
 
 
@@ -422,18 +427,26 @@ def _long_run_variance(series: np.ndarray) -> float:
     n = len(series)
     centered = series - series.mean()
     lags = min(n - 1, int(4 * (n / 100) ** (2 / 9)))
-    return float(centered @ centered / n + 2 * sum(
+    return max(0.0, float(centered @ centered / n + 2 * sum(
         (1 - lag / (lags + 1)) * (centered[lag:] @ centered[:-lag]) / n
-        for lag in range(1, lags + 1)))
+        for lag in range(1, lags + 1))))
 
 
 def locate_break(a: np.ndarray, b: np.ndarray) -> tuple[int, int, int]:
     """A stretch's best boundary for one break and the 95% range of boundaries: those whose
-    fits leave at most BREAK_RANGE_LR times eta squared more residual than the best, where eta
+    fits leave at most BREAK_RANGE_LR times eta squared more residual than the best. Eta
     squared is the long-run variance of the residuals times the change in fit over that
-    change's mean square (Bai 1997; Hansen 2000)."""
-    a, b = _stabilized(a[:, a.any(axis=0)], b)
-    splits = _boundaries(len(b))
+    change's mean square (Bai 1997; Hansen 2000), taken on each side of the break apart: a
+    boundary before it moves units of the earlier side, whose noise can differ from the
+    later side's many times over across a plan change. Each side rescaled by its own eta is
+    the same process, so the one critical value holds."""
+    a = a[:, a.any(axis=0)]
+    splits = _boundaries(len(b), a.shape[1])
+    if not len(splits):
+        # Too few units to move within; the boundary stays where the search put it.
+        middle = len(b) // 2
+        return middle, middle, middle
+    a, b = _stabilized(a, b)
     before = _prefix_rss(a, b)
     after = _prefix_rss(a[::-1], b[::-1])[::-1]
     apart = before[splits - 1] + after[splits]
@@ -442,8 +455,16 @@ def locate_break(a: np.ndarray, b: np.ndarray) -> tuple[int, int, int]:
             for part, values in ((a[:split], b[:split]), (a[split:], b[split:]))]
     residuals = b - np.concatenate([a[:split] @ fits[0], a[split:] @ fits[1]])
     change = a @ (fits[1] - fits[0])
-    eta = _long_run_variance(change * residuals) / max(float(change @ change) / len(b), 1e-12)
-    near = splits[apart - apart.min() <= BREAK_RANGE_LR * eta]
+
+    def eta(side: slice) -> float:
+        shift = change[side]
+        return _long_run_variance(shift * residuals[side]) / max(float(shift @ shift) / len(shift),
+                                                                  1e-12)
+
+    # The units between a boundary and the break can come from either side when the break's
+    # own place is uncertain, so the noisier side's scale holds for both.
+    scale = max(eta(slice(0, split)), eta(slice(split, None)))
+    near = splits[apart - apart.min() <= BREAK_RANGE_LR * scale]
     return split, int(near.min()), int(near.max())
 
 
@@ -461,11 +482,13 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
         for start, stop in zip(edges, edges[1:]):
             if (start, stop) not in searched:
                 searched[start, stop] = find_break(a[start:stop], b[start:stop], rng)
-            if searched[start, stop]:
-                candidates.append((searched[start, stop]["p_value"], start, stop))
+            tested = searched[start, stop]
+            if tested:
+                # The smallest p-value counts first; at the simulations' floor, the largest F.
+                candidates.append((tested["p_value"], -tested["f"], start, stop))
         if not candidates:
             break
-        p_value, start, stop = min(candidates)
+        p_value, _, start, stop = min(candidates)
         if p_value >= BREAK_ALPHA / (len(edges) - 1):
             break
         split = start + searched[start, stop]["split"]
@@ -474,6 +497,12 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
     whole = searched[0, n]
     if whole is None:
         return [], None
+    # Each break moves to its best boundary between its neighbors, in time order, so breaks
+    # stay ordered and at least a search's margin apart; ranges follow the final places.
+    tests = [accepted[split] for split in edges[1:-1]]
+    for place in range(1, len(edges) - 1):
+        start, stop = edges[place - 1], edges[place + 1]
+        edges[place] = start + locate_break(a[start:stop], b[start:stop])[0]
 
     def described(start: int, stop: int, tested: dict[str, Any]) -> dict[str, Any]:
         split, earliest, latest = locate_break(a[start:stop], b[start:stop])
@@ -482,7 +511,7 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
                 "p_value": tested["p_value"], "boundaries": tested["boundaries"],
                 "at_edge": split - BREAK_MIN_UNITS <= 0 or split + BREAK_MIN_UNITS >= n}
 
-    found = [described(edges[place - 1], edges[place + 1], accepted[edges[place]])
+    found = [described(edges[place - 1], edges[place + 1], tests[place - 1])
              for place in range(1, len(edges) - 1)]
     return found, described(0, n, whole)
 
@@ -572,8 +601,9 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
         result["kinds"] = kind_check(names, spend, kind_spend, read_spend, model_mix, b, rng)
     if breaks:
         found, first = find_breaks(a, b, rng)
+        result["breaks"] = {"breaks": [], "largest": None, "segments": []}
         if first:
-            edges = [0, *sorted({result["split"] for result in found}), len(b)]
+            edges = [0, *(result["split"] for result in found), len(b)]
 
             def segment(start: int, stop: int) -> dict[str, Any]:
                 estimate, low, high, _ = _joint_fit(a[start:stop], b[start:stop], rng)
@@ -582,6 +612,7 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
                         "points": float(b[start:stop].sum()),
                         "models": [{"model": name,
                                     "api_usd": float(spend[start:stop, index].sum()),
+                                    "units": int((spend[start:stop, index] > 0).sum()),
                                     "usd_per_point": per_point(estimate[index]),
                                     "usd_per_point_low": per_point(high[index]),
                                     "usd_per_point_high": per_point(low[index])}
@@ -737,18 +768,27 @@ def print_breaks(report: dict[str, Any]) -> None:
                 f"{when(found['latest'])}), p = {found['p_value']:.3f} over "
                 f"{found['boundaries']} boundaries{edge}")
 
+    if not report["largest"]:
+        print("  too few units to search for a break")
+        return
     if not report["breaks"]:
         print(f"  no break: the largest change is at {located(report['largest'])}")
         return
+
+    def moved(before: dict[str, Any], after: dict[str, Any]) -> bool:
+        # A model moved when it ran in a few units on each side and its ranges do not overlap.
+        return (min(before["units"], after["units"]) >= BREAK_MOVED_UNITS
+                and apart(before, after))
     segments = report["segments"]
     for number, found in enumerate(report["breaks"]):
         # A model moved at a break when its ranges in the parts on each side do not overlap.
-        moved = [before["model"] for before, after in zip(segments[number]["models"],
+        shifted = [before["model"] for before, after in zip(segments[number]["models"],
                                                           segments[number + 1]["models"])
-                 if before["api_usd"] and after["api_usd"] and apart(before, after)]
-        note = "" if moved else ", though no single model's range moved"
+                 if moved(before, after)]
+        note = "" if shifted else ", though no single model's range moved"
         print(f"  BREAK{note}: {located(found)}")
-    rates = [part["api_usd"] / part["points"] for part in segments if part["points"] > 0]
+    rates = [part["api_usd"] / part["points"] for part in segments
+             if part["points"] > 0 and part["api_usd"] > 0]
     if rates and max(rates) > BREAK_UNIT_SPREAD * min(rates):
         # Units hold about the same dollars throughout, sized at the window's overall value,
         # so a stretch worth far less per point has far larger units and fewer of them.
@@ -762,7 +802,7 @@ def print_breaks(report: dict[str, Any]) -> None:
                 continue
             previous = next((m for m in segments[number - 1]["models"]
                              if m["model"] == model["model"]), None) if number else None
-            mark = " MOVED" if previous and previous["api_usd"] and apart(previous, model) else ""
+            mark = " MOVED" if previous and moved(previous, model) else ""
             print(f"      {model['model']:<26} {money(model['usd_per_point'], 'no rise'):>10}"
                   f" ({money(model['usd_per_point_low'], 'no rise')} to"
                   f" {money(model['usd_per_point_high'], 'unbounded')}){mark}")
