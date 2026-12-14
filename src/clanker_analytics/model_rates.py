@@ -566,7 +566,9 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
 
             def described(result: dict[str, Any]) -> dict[str, Any]:
                 return {"from": _time_text(intervals[result["split"]][0]),
-                        "earliest": _time_text(intervals[result["earliest"]][0]),
+                        # A change at a boundary happened after the unit before it ended,
+                        # which reaches back across any stretch without readings.
+                        "earliest": _time_text(intervals[result["earliest"] - 1][1]),
                         "latest": _time_text(intervals[result["latest"]][0]),
                         **{key: result[key] for key in ("p_value", "boundaries", "at_edge")}}
 
