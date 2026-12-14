@@ -110,7 +110,7 @@ class TestModelRates(Case):
         assert found["p_value"] < 0.05
         assert abs(model_rates._parse_time(found["from"]) - cut) < timedelta(hours=12)
         earliest, latest = (model_rates._parse_time(found[key]) for key in ("earliest", "latest"))
-        assert earliest - timedelta(hours=6) <= cut <= latest + timedelta(hours=6)
+        assert earliest <= cut <= latest
         assert latest - earliest < timedelta(days=3)
         for part, scale in zip(report["segments"], (1, 2)):
             for model in part["models"]:
@@ -150,8 +150,9 @@ class TestModelRates(Case):
             out = io.StringIO()
             with redirect_stdout(out):
                 model_rates.print_breaks({"breaks": [found], "largest": found, "segments": [
-                    {"from": "2026-08-20T18:41:00Z", "models": [before]},
-                    {"from": found["from"], "models": [after]}]})
+                    {"from": "2026-08-20T18:41:00Z", "api_usd": 50.0, "points": 5.0,
+                     "models": [before]},
+                    {"from": found["from"], "api_usd": 50.0, "points": 5.0, "models": [after]}]})
             return out.getvalue()
 
         apart = printed(model(10, 12), model(4, 6))
