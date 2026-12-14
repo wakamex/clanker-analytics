@@ -3169,13 +3169,13 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
         return 0
 
     if args.command == "model-rates":
-        from clanker_analytics.model_rates import fit_window, print_fit, print_kinds
+        from clanker_analytics.model_rates import fit_window, print_break, print_fit, print_kinds
         from clanker_analytics.quota import connect
         start, end = (datetime.fromisoformat(value).replace(tzinfo=timezone.utc) if value else None
                       for value in (args.start, args.end))
         with connect(Path(args.quota_db)) as quota_db:
             results = [fit_window(db, quota_db, *window.split(":", 1), start, end, args.points,
-                                  kinds=args.kinds)
+                                  kinds=args.kinds, breaks=args.breaks)
                        for window in args.window or DEFAULT_RATE_WINDOWS]
         if args.json:
             print(json.dumps(results, indent=2))
@@ -3184,6 +3184,8 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
                 print_fit(result)
                 if "kinds" in result:
                     print_kinds(result["kinds"])
+                if "break" in result:
+                    print_break(result["break"])
         return 0
 
     if args.command in ("quota-history", "value"):
@@ -3469,6 +3471,9 @@ def main(argv: list[str] | None = None):
     rates.add_argument("--kinds", action="store_true",
                        help="Also value each kind of token, and each model with cache reads "
                             "valued apart, to see whether model values reflect token mix")
+    rates.add_argument("--breaks", action="store_true",
+                       help="Also find the most likely date the values per point changed, such "
+                            "as a cut in the provider's limits, and test it")
     rates.add_argument("--from", dest="start", metavar="DATE",
                        help="Fit readings from this UTC date or time")
     rates.add_argument("--to", dest="end", metavar="DATE",

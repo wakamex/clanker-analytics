@@ -19,13 +19,14 @@ def _text(moment: datetime) -> str:
 
 
 class TestModelRates(Case):
-    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3):
+    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3, limit_cut=None):
         """Two accounts on one plan, each in use half of every day for three weeks, read
         every five minutes in whole points a minute behind their usage. Each mix_minutes
         runs a random mix of the two models, or Opus alone with probability opus_alone.
         Their weeks reset on different days. Each request's cost is output, in a share drawn
         for the stretch, and cache reads; the limit counts a dollar of cache reads as
-        read_weight dollars of output."""
+        read_weight dollars of output. From the time limit_cut, the limits are halved, so
+        the same usage takes twice the points."""
         rng = np.random.default_rng(1)
         quota = connect(self.tmp_path / "quota.sqlite3")
         tokens = duckdb.connect()
@@ -58,7 +59,8 @@ class TestModelRates(Case):
                     output = usd * output_share
                     requests.append(("Claude Code", model, _text(now + timedelta(minutes=1)), usd,
                                      0.0, output, usd - output, 0.0, 0.0))
-                    used[account] += (output + read_weight * (usd - output)) / price
+                    cut = 2 if limit_cut and now >= limit_cut else 1
+                    used[account] += cut * (output + read_weight * (usd - output)) / price
         quota.executemany("""
             INSERT INTO quota_samples (provider, account_key, bucket_id, bucket_label, scope_type,
                 scope_id, window_kind, window_seconds, effective_at, collected_at, used_pct,
@@ -94,6 +96,28 @@ class TestModelRates(Case):
         assert opus["cache_read"]["usd_per_point"] > opus["output"]["usd_per_point"]
         # Sonnet's mix at Opus's kind prices predicts an Opus-like price, far from its own.
         assert check["mix_predicted_usd_per_point"]["claude-sonnet-5-5"] > 40
+
+    def test_finds_a_limit_cut_and_its_date(self):
+        cut = START + timedelta(days=12)
+        quota, tokens = self._pool(limit_cut=cut)
+
+        found = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                       breaks=True)["break"]
+
+        assert found["p_value"] < 0.05
+        assert abs(model_rates._parse_time(found["from"]) - cut) < timedelta(hours=12)
+        for model in found["models"]:
+            price = PRICES[model["model"]]
+            assert model["before"]["usd_per_point_low"] <= price <= model["before"]["usd_per_point_high"]
+            assert model["after"]["usd_per_point_low"] <= price / 2 <= model["after"]["usd_per_point_high"]
+
+    def test_finds_no_break_in_unchanged_limits(self):
+        quota, tokens = self._pool()
+
+        found = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                       breaks=True)["break"]
+
+        assert found["p_value"] >= 0.05
 
     def test_units_are_cut_by_usage_and_stop_at_an_unusable_interval(self):
         at = [START + timedelta(hours=hour) for hour in range(6)]

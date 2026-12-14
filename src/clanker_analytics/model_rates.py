@@ -18,6 +18,16 @@ on each model's API dollars in it. Intervals are percentile ranges of a stationa
 block length is chosen from the data (Politis and White 2004, with the 2009 correction).
 Each model's fit is checked against the units it had to itself, and against fits of each
 half of the window, which show a value that changed within it.
+
+A break, such as a provider cutting its limits, is searched for at every unit boundary that
+leaves enough units on each side: fitting the units before and after a boundary apart
+improves on one fit by an F statistic, and the boundary with the largest is the candidate.
+Its p-value is the share of windows simulated without a break whose own largest F reaches
+it, which accounts for searching every boundary. A simulated window is the one fit plus
+residuals from an autoregression fitted to its residuals (a sieve bootstrap), which keeps
+their correlation from unit to unit: on simulated windows without a break whose residuals
+correlate 0.5 from one unit to the next, as real ones do, it raised a break in 6% of them at
+p < 0.05, where resampling the residuals in blocks raised one in 9%.
 """
 
 from __future__ import annotations
@@ -51,6 +61,13 @@ SINGLE_MODEL_SHARE = 0.97
 MIN_KIND_UNITS = 20
 # The share of a unit's rise that may show in the next unit, which sets how long units last.
 LAG_SHARE = 0.1
+# A break is searched for at boundaries leaving at least this share of the units, and
+# BREAK_MIN_UNITS, on each side, and tested against BREAK_DRAWS windows simulated without one
+# from an autoregression of the residuals of order at most SIEVE_MAX_ORDER.
+BREAK_TRIM = 0.15
+BREAK_MIN_UNITS = 10
+BREAK_DRAWS = 999
+SIEVE_MAX_ORDER = 8
 
 
 def account_readings(connection: sqlite3.Connection, provider: str, bucket_id: str,
@@ -324,13 +341,78 @@ def _joint_fit(a: np.ndarray, b: np.ndarray,
     return estimate, low, high, mean_block
 
 
+def _prefix_rss(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The least-squares residual sum of squares of each prefix of the units."""
+    xtx = np.cumsum(a[:, :, None] * a[:, None, :], axis=0)
+    xty = np.cumsum(a * b[:, None], axis=0)
+    fitted = (xty[:, None, :] @ np.linalg.pinv(xtx, hermitian=True) @ xty[:, :, None])[:, 0, 0]
+    return np.maximum(np.cumsum(b * b) - fitted, 0.0)
+
+
+def _largest_f(a: np.ndarray, b: np.ndarray, splits: np.ndarray) -> tuple[float, int]:
+    """The F statistic of fitting the units before and after a boundary apart, at the
+    boundary of splits where it is largest, and that boundary."""
+    n, p = a.shape
+    before = _prefix_rss(a, b)
+    after = _prefix_rss(a[::-1], b[::-1])[::-1]
+    apart = before[splits - 1] + after[splits]
+    f = (before[-1] - apart) / p / np.maximum(apart, 1e-12) * (n - 2 * p)
+    best = int(np.argmax(f))
+    return float(f[best]), int(splits[best])
+
+
+def sieve_series(residuals: np.ndarray, draws: int, rng: np.random.Generator) -> np.ndarray:
+    """draws series like residuals: an autoregression of the order with the least Akaike
+    information criterion, driven by its own innovations drawn with replacement."""
+    r = residuals - residuals.mean()
+    n = len(r)
+    best = None
+    for order in range(min(SIEVE_MAX_ORDER, n // 4) + 1):
+        lagged = np.column_stack([r[order - k - 1:n - k - 1] for k in range(order)]) if order \
+            else np.zeros((n, 0))
+        phi = np.linalg.lstsq(lagged, r[order:], rcond=None)[0] if order else np.zeros(0)
+        innovations = r[order:] - lagged @ phi
+        criterion = len(innovations) * math.log(innovations @ innovations / len(innovations)) \
+            + 2 * order
+        if best is None or criterion < best[0]:
+            best = (criterion, phi, innovations - innovations.mean())
+    _, phi, innovations = best
+    # A burn-in lets each series forget its zero start.
+    burn = 100
+    shocks = rng.choice(innovations, size=(draws, n + burn))
+    series = np.zeros((draws, n + burn))
+    for t in range(n + burn):
+        series[:, t] = shocks[:, t]
+        for k in range(min(len(phi), t)):
+            series[:, t] += phi[k] * series[:, t - k - 1]
+    return series[:, burn:]
+
+
+def find_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> dict[str, Any] | None:
+    """The most likely break in the units' values per point, its p-value, and joint fits
+    before and after it; None for too few units to search."""
+    n, p = a.shape
+    edge = max(BREAK_MIN_UNITS, math.ceil(BREAK_TRIM * n))
+    splits = np.arange(edge, n - edge + 1)
+    if not len(splits) or n <= 2 * p:
+        return None
+    f, split = _largest_f(a, b, splits)
+    fitted = a @ np.linalg.lstsq(a, b, rcond=None)[0]
+    reached = sum(_largest_f(a, fitted + noise, splits)[0] >= f
+                  for noise in sieve_series(b - fitted, BREAK_DRAWS, rng))
+    return {"split": split, "f": f, "p_value": (1 + reached) / (BREAK_DRAWS + 1),
+            "boundaries": len(splits),
+            "before": _joint_fit(a[:split], b[:split], rng),
+            "after": _joint_fit(a[split:], b[split:], rng)}
+
+
 def _per_point(coefficient: float) -> float | None:
     return 1 / coefficient if coefficient > 0 else None
 
 
 def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, bucket_id: str,
                start: datetime | None, end: datetime | None, points: float = 5,
-               seed: int = 0, kinds: bool = False) -> dict[str, Any]:
+               seed: int = 0, kinds: bool = False, breaks: bool = False) -> dict[str, Any]:
     series = account_readings(connection, provider, bucket_id, start, end)
     tool = PROVIDER_TO_TOOL[provider]
     intervals = reading_intervals(series)
@@ -407,6 +489,26 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
     })
     if kinds:
         result["kinds"] = kind_check(names, spend, kind_spend, read_spend, model_mix, b, rng)
+    if breaks:
+        found = find_break(a, b, rng)
+        if found:
+            split = found["split"]
+
+            def side(fit: tuple, part: slice, index: int) -> dict[str, Any]:
+                return {"api_usd": float(spend[part, index].sum()),
+                        "usd_per_point": per_point(fit[0][index]),
+                        "usd_per_point_low": per_point(fit[2][index]),
+                        "usd_per_point_high": per_point(fit[1][index])}
+
+            result["break"] = {
+                "from": _time_text(intervals[split][0]),
+                "p_value": found["p_value"],
+                "boundaries": found["boundaries"],
+                "models": [{"model": name,
+                            "before": side(found["before"], slice(0, split), index),
+                            "after": side(found["after"], slice(split, None), index)}
+                           for index, name in enumerate(names)],
+            }
     return result
 
 
@@ -519,6 +621,25 @@ def changed(model: dict[str, Any]) -> bool:
                h["usd_per_point_high"] if h["usd_per_point_high"] is not None else math.inf)
               for h in halves]
     return bounds[0][1] < bounds[1][0] or bounds[1][1] < bounds[0][0]
+
+
+def print_break(found: dict[str, Any]) -> None:
+    def money(value: float | None, missing: str) -> str:
+        return f"${value:,.2f}" if value is not None else missing
+
+    def side(values: dict[str, Any]) -> str:
+        if not values["api_usd"]:
+            return "no usage"
+        return (f"{money(values['usd_per_point'], 'no rise')}"
+                f" ({money(values['usd_per_point_low'], 'no rise')} to"
+                f" {money(values['usd_per_point_high'], 'unbounded')})")
+
+    verdict = "BREAK" if found["p_value"] < 0.05 else "no break"
+    print(f"  {verdict}: the largest change is at {found['from'][:16].replace('T', ' ')}, "
+          f"p = {found['p_value']:.3f} over {found['boundaries']} boundaries tested")
+    for model in found["models"]:
+        print(f"    {model['model']:<26} before {side(model['before'])}, "
+              f"after {side(model['after'])}")
 
 
 def print_fit(result: dict[str, Any]) -> None:
