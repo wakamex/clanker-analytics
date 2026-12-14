@@ -21,14 +21,14 @@ def _text(moment: datetime) -> str:
 
 
 class TestModelRates(Case):
-    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3, limit_cut=None):
+    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3, limit_cuts=()):
         """Two accounts on one plan, each in use half of every day for three weeks, read
         every five minutes in whole points a minute behind their usage. Each mix_minutes
         runs a random mix of the two models, or Opus alone with probability opus_alone.
         Their weeks reset on different days. Each request's cost is output, in a share drawn
         for the stretch, and cache reads; the limit counts a dollar of cache reads as
-        read_weight dollars of output. From the time limit_cut, the limits are halved, so
-        the same usage takes twice the points."""
+        read_weight dollars of output. limit_cuts lists (time, factor): from each time, the
+        same usage takes factor times the points."""
         rng = np.random.default_rng(1)
         quota = connect(self.tmp_path / "quota.sqlite3")
         tokens = duckdb.connect()
@@ -61,7 +61,7 @@ class TestModelRates(Case):
                     output = usd * output_share
                     requests.append(("Claude Code", model, _text(now + timedelta(minutes=1)), usd,
                                      0.0, output, usd - output, 0.0, 0.0))
-                    cut = 2 if limit_cut and now >= limit_cut else 1
+                    cut = next((factor for at, factor in reversed(limit_cuts) if now >= at), 1)
                     used[account] += cut * (output + read_weight * (usd - output)) / price
         quota.executemany("""
             INSERT INTO quota_samples (provider, account_key, bucket_id, bucket_label, scope_type,
@@ -101,40 +101,61 @@ class TestModelRates(Case):
 
     def test_finds_a_limit_cut_and_its_date(self):
         cut = START + timedelta(days=12)
-        quota, tokens = self._pool(limit_cut=cut)
+        quota, tokens = self._pool(limit_cuts=[(cut, 2)])
 
-        found = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
-                                       breaks=True)["break"]
+        report = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                        breaks=True)["breaks"]
 
+        [found] = report["breaks"]
         assert found["p_value"] < 0.05
         assert abs(model_rates._parse_time(found["from"]) - cut) < timedelta(hours=12)
-        for model in found["models"]:
-            price = PRICES[model["model"]]
-            assert model["before"]["usd_per_point_low"] <= price <= model["before"]["usd_per_point_high"]
-            assert model["after"]["usd_per_point_low"] <= price / 2 <= model["after"]["usd_per_point_high"]
+        earliest, latest = (model_rates._parse_time(found[key]) for key in ("earliest", "latest"))
+        assert earliest - timedelta(hours=6) <= cut <= latest + timedelta(hours=6)
+        assert latest - earliest < timedelta(days=3)
+        for part, scale in zip(report["segments"], (1, 2)):
+            for model in part["models"]:
+                price = PRICES[model["model"]] / scale
+                assert model["usd_per_point_low"] <= price <= model["usd_per_point_high"]
+
+    def test_finds_each_of_two_limit_cuts(self):
+        # The same usage takes 1.5 times the points from day 7 and 2.5 times from day 14.
+        quota, tokens = self._pool(limit_cuts=[(START + timedelta(days=7), 1.5),
+                                               (START + timedelta(days=14), 2.5)])
+
+        report = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                        breaks=True)["breaks"]
+
+        found = [model_rates._parse_time(result["from"]) for result in report["breaks"]]
+        assert len(found) == 2
+        for at, day in zip(found, (7, 14)):
+            assert abs(at - (START + timedelta(days=day))) < timedelta(hours=12)
 
     def test_finds_no_break_in_unchanged_limits(self):
         quota, tokens = self._pool()
 
-        found = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
-                                       breaks=True)["break"]
+        report = model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                        breaks=True)["breaks"]
 
-        assert found["p_value"] >= 0.05
+        assert report["breaks"] == [] and report["largest"]["p_value"] >= 0.05
 
     def test_a_break_names_the_models_whose_ranges_moved(self):
-        def side(low, high):
-            return {"api_usd": 50.0, "usd_per_point": (low + high) / 2,
+        def model(low, high):
+            return {"model": "m", "api_usd": 50.0, "usd_per_point": (low + high) / 2,
                     "usd_per_point_low": low, "usd_per_point_high": high}
 
-        def printed(models):
+        def printed(before, after):
+            found = {"from": "2026-10-09T08:00:00Z", "earliest": "2026-10-05T19:39:00Z",
+                     "latest": "2026-10-12T02:26:00Z", "p_value": 0.01, "boundaries": 100,
+                     "at_edge": False}
             out = io.StringIO()
             with redirect_stdout(out):
-                model_rates.print_break({"from": "2026-10-05T19:39:00Z", "p_value": 0.01,
-                                         "boundaries": 100, "models": models})
+                model_rates.print_breaks({"breaks": [found], "largest": found, "segments": [
+                    {"from": "2026-08-20T18:41:00Z", "models": [before]},
+                    {"from": found["from"], "models": [after]}]})
             return out.getvalue()
 
-        apart = printed([{"model": "m", "before": side(10, 12), "after": side(4, 6)}])
-        overlapping = printed([{"model": "m", "before": side(10, 40), "after": side(9, 11)}])
+        apart = printed(model(10, 12), model(4, 6))
+        overlapping = printed(model(10, 40), model(9, 11))
 
         assert "BREAK:" in apart and "MOVED" in apart
         assert "no single model's range moved" in overlapping and "MOVED" not in overlapping

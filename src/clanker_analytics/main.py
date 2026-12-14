@@ -3169,7 +3169,7 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
         return 0
 
     if args.command == "model-rates":
-        from clanker_analytics.model_rates import fit_window, print_break, print_fit, print_kinds
+        from clanker_analytics.model_rates import fit_window, print_breaks, print_fit, print_kinds
         from clanker_analytics.quota import connect
         start, end = (datetime.fromisoformat(value).replace(tzinfo=timezone.utc) if value else None
                       for value in (args.start, args.end))
@@ -3184,8 +3184,8 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
                 print_fit(result)
                 if "kinds" in result:
                     print_kinds(result["kinds"])
-                if "break" in result:
-                    print_break(result["break"])
+                if "breaks" in result:
+                    print_breaks(result["breaks"])
         return 0
 
     if args.command in ("quota-history", "value"):
