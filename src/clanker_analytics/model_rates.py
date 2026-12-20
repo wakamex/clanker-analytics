@@ -47,6 +47,7 @@ import numpy as np
 
 from clanker_analytics.quota import (
     PROVIDER_TO_TOOL, SUBSCRIPTION_USAGE, _parse_time, _time_text, ensure_billing_column,
+    recorded_plan,
 )
 from clanker_analytics.rows import insert_rows
 
@@ -96,7 +97,8 @@ def account_readings(connection: sqlite3.Connection, provider: str, bucket_id: s
         at = _parse_time(at)
         if (start and at < start) or (end and at > end):
             continue
-        series.setdefault(account, []).append((at, used, _parse_time(resets), plan))
+        series.setdefault(account, []).append(
+            (at, used, _parse_time(resets), recorded_plan(provider, plan)))
     return series
 
 

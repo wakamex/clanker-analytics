@@ -489,8 +489,16 @@ def adopt_unnamed_history(connection: sqlite3.Connection, samples: Iterable[Quot
     return changed
 
 
+def recorded_plan(provider: str, plan: str | None) -> str | None:
+    """A stored reading's plan. Versions up to 0.5.11 recorded Google's g1-ultra-tier, the
+    $200 Ultra tier, as "ultra"."""
+    return "ultra_200" if provider == "antigravity" and plan == "ultra" else plan
+
+
 def _sample_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return dict(row)
+    sample = dict(row)
+    sample["plan"] = recorded_plan(sample["provider"], sample["plan"])
+    return sample
 
 
 def latest_samples(connection: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -722,7 +730,7 @@ def history_calibration(periods: list[dict[str, Any]], bucket: dict[str, Any],
     def plan_name(value: str | None) -> str | None:
         """The plan's family, such as pro for pro_200, so a reading that names its tier and
         one that does not compare as the same plan. Google's Ultra tiers are different plans
-        (ultra_100 and ultra), and a Google plan named without its tier, such as Google AI
+        (ultra_100 and ultra_200), and a Google plan named without its tier, such as Google AI
         Ultra, could be either, so it compares as unknown."""
         if not value:
             return None
@@ -779,11 +787,13 @@ def sibling_calibration(connection: sqlite3.Connection, bucket: dict[str, Any],
     worth. Intervals on another plan are left out. Returns None without enough joint rise.
     """
     def readings(window: dict[str, Any]) -> list[tuple]:
-        return connection.execute("""
+        rows = connection.execute("""
             SELECT effective_at, used_pct, resets_at, plan FROM quota_samples
             WHERE provider = ? AND account_key = ? AND bucket_id = ? AND scope_id = ?
         """, (bucket["provider"], bucket["account_key"], window["bucket_id"],
-              window["scope_id"])).fetchall()
+              window["scope_id"]))
+        return [(at, used, resets, recorded_plan(bucket["provider"], plan))
+                for at, used, resets, plan in rows]
 
     # Readings of both windows taken from the same snapshot share its time.
     theirs = {at: (used, resets) for at, used, resets, _ in readings(sibling)}
@@ -1510,6 +1520,19 @@ VALUE_MIN_USED_PCT = 15
 # Antigravity quota comes with the Google AI plan that gemini-cli-usage reports.
 PLAN_TOOLS = {"Agy": "Gemini"}
 
+# Tools whose weekly limits by model group are separate allowances of one subscription.
+# Claude's Fable week is a further cap within its main week, so Claude is not one.
+SEPARATE_ALLOWANCE_TOOLS = {"Agy"}
+
+
+def _allowance(period: dict[str, Any]) -> str | None:
+    """The model group a period's limit covers, such as Gemini in "account:Gemini:1w", for
+    a tool whose groups are separate allowances."""
+    if period["tool"] not in SEPARATE_ALLOWANCE_TOOLS:
+        return None
+    parts = period["limit_id"].split(":")
+    return parts[-2] if len(parts) > 1 else None
+
 
 def _period_plan(tool: str, period: dict[str, Any],
                  current: tuple[str | None, float | None]) -> tuple[str | None, float | None]:
@@ -1527,23 +1550,24 @@ def build_value_report(history: dict[str, Any], plans: dict[str, tuple[str, floa
                        forced: Iterable[str] = (),
                        labels: dict[tuple[str, str], str] | None = None) -> dict[str, Any]:
     """Compare each tool's latest weekly full-quota API value with the price of the plan
-    that week ran on, for each account the tool was used with. Tools in `forced` use the
+    that week ran on, for each account the tool was used with and each separate allowance
+    its subscription has. Tools in `forced` use the
     plan in `plans` whatever the week's snapshots reported. `labels` names accounts as
     account_labels does."""
     providers = {tool: provider for provider, tool in PROVIDER_TO_TOOL.items()}
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    latest: dict[tuple[str, str, str], dict[str, Any]] = {}
     for period in history["periods"]:
         if (period["window_minutes"] != 7 * 24 * 60 or period["total_tokens"] <= 0
                 or period["used_pct"] <= VALUE_MIN_USED_PCT):
             continue
-        key = (period["tool"], period.get("account") or "default")
+        key = (period["tool"], period.get("account") or "default", _allowance(period) or "")
         current = latest.get(key)
         rank = (*_period_order(period)[:2], period["used_pct"])
         if current is None or rank > current["rank"]:
             latest[key] = {"rank": rank, "period": period}
 
     tools = []
-    for (tool, account), entry in sorted(latest.items()):
+    for (tool, account, allowance), entry in sorted(latest.items()):
         period = entry["period"]
         weekly = period["full_quota_api_equivalent_cost_estimate_usd"]
         monthly = weekly * WEEKS_PER_MONTH
@@ -1560,6 +1584,7 @@ def build_value_report(history: dict[str, Any], plans: dict[str, tuple[str, floa
             "tool": tool,
             "account": account,
             "account_label": (labels or {}).get((providers.get(tool, ""), account)),
+            "allowance": allowance or None,
             "plan": plan,
             "plan_usd_per_month": price,
             "limit_id": period["limit_id"],
@@ -1593,7 +1618,7 @@ def print_value_report(report: dict[str, Any]) -> None:
         multiple = item["api_equivalent_multiple"]
         account = item.get("account") or "default"
         rows.append([
-            item["tool"],
+            f"{item['tool']} ({item['allowance']})" if item["allowance"] else item["tool"],
             item.get("account_label") or (account if account == "default" else account[:8]),
             item["plan"] or "-",
             money(item["plan_usd_per_month"]),
@@ -1617,7 +1642,8 @@ def print_value_report(report: dict[str, Any]) -> None:
         f"more than {VALUE_MIN_USED_PCT}% used. "
         f"Month: full week x {report['weeks_per_month']:.3f}. $/1M uses that week's own "
         "token mix, counting input, cache, and output tokens. Each account of a tool is a "
-        "separate subscription. The plan is the one that week's quota snapshots reported, or "
+        "separate subscription, and a model group in parentheses is a separate allowance of "
+        "one, compared with the whole plan's price. The plan is the one that week's quota snapshots reported, or "
         "else the one detected or configured for the tool."
     )
 

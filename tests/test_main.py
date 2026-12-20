@@ -2133,9 +2133,9 @@ class TestPlanDetection(Case):
             ("codex", "pro_200", "Codex", ("pro_200", 200)),
             ("codex", "plus", "Codex", ("plus", 20)),
             ("gemini", "g1-pro-tier", "Gemini", ("pro", 19.99)),
-            # Google AI Ultra has two tiers that the plan name cannot tell apart.
-            ("gemini", "g1-ultra-tier", "Gemini", ("ultra", 0)),
-            # As clanker-usage names Google plans, with the tier id: $100 Ultra is ultra_100.
+            # Only the tier id tells Google AI Ultra's $100 and $200 tiers apart.
+            ("gemini", "g1-ultra-tier", "Gemini", ("ultra_200", 199.99)),
+            ("agy", "Google AI Ultra (g1-ultra-tier)", "Gemini", ("ultra_200", 199.99)),
             ("gemini", "Google AI Ultra (g1-ultra-lite-tier)", "Gemini", ("ultra_100", 99.99)),
             ("agy", "Google AI Ultra (g1-ultra-lite-tier)", "Gemini", ("ultra_100", 99.99)),
             ("agy", "Google AI Ultra", "Gemini", ("Google AI Ultra", 0)),

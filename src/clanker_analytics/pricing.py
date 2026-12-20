@@ -65,9 +65,9 @@ CONFIG_PATH = (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 
 
 # Google's plan tier ids. Google names both Ultra tiers "Google AI Ultra"; only the id tells
-# them apart. g1-ultra-lite-tier is the $100 tier. g1-ultra-tier, which may be the $200
-# tier, has not been seen from a live account, so it stays the unpriced "ultra".
-GOOGLE_TIERS = {"g1-pro-tier": "pro", "g1-ultra-lite-tier": "ultra_100", "g1-ultra-tier": "ultra"}
+# them apart.
+GOOGLE_TIERS = {"g1-pro-tier": "pro", "g1-ultra-lite-tier": "ultra_100",
+                "g1-ultra-tier": "ultra_200"}
 
 
 def normalize_plan(plan: str) -> str:

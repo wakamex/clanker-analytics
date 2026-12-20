@@ -9,6 +9,7 @@ import subprocess
 import duckdb
 
 from clanker_analytics import quota
+from clanker_analytics.model_rates import account_readings
 from clanker_analytics.quota import (
     QuotaSample,
     build_quota_history,
@@ -530,11 +531,51 @@ class TestQuota(Case):
 
         # Google's $100 and $200 Ultra tiers are different plans; Google AI Ultra, named
         # without its tier, could be either.
-        upgraded = dict(bucket, plan="ultra")
+        upgraded = dict(bucket, plan="ultra_200")
         assert quota.history_calibration(
-            [period("2026-10-30T10:00:00Z", 40, 12.0), period("2026-10-30T15:00:00Z", 50, 100.0, plan="ultra"),
+            [period("2026-10-30T10:00:00Z", 40, 12.0), period("2026-10-30T15:00:00Z", 50, 100.0, plan="ultra_200"),
              period("2026-10-30T20:00:00Z", 50, 50.0, plan="Google AI Ultra")],
             upgraded, now)["api_usd_per_quota_percentage_point"] == approx(150 / 100)
+
+    def test_stored_ultra_readings_are_the_200_dollar_plan(self):
+        # Versions up to 0.5.11 stored Google's $200 tier as "ultra".
+        with connect(self.tmp_path / "quota.sqlite3") as connection:
+            for hour, plan in enumerate(("ultra_100", "ultra", "ultra_200")):
+                insert_samples(connection, _usage_samples(
+                    "antigravity", f"2026-12-01T0{hour}:00:00Z",
+                    [("Gemini weekly", 604800, "Gemini", 10 * hour + 5, "2026-12-07T00:00:00Z")],
+                    "acct", plan))
+            [bucket] = connection.execute("SELECT DISTINCT bucket_id FROM quota_samples").fetchone()
+            read = account_readings(connection, "antigravity", bucket, None, None)
+            [latest] = quota.latest_samples(connection)
+            observed = quota._recorder_observations(connection)
+            stored = [row[0] for row in connection.execute(
+                "SELECT plan FROM quota_samples ORDER BY effective_at")]
+
+        assert [reading[3] for reading in read["acct"]] == ["ultra_100", "ultra_200", "ultra_200"]
+        assert latest["plan"] == "ultra_200"
+        assert [row[-1] for row in observed] == ["ultra_100", "ultra_200", "ultra_200"]
+        assert stored == ["ultra_100", "ultra", "ultra_200"]
+        assert quota.recorded_plan("cursor", "ultra") == "ultra"
+
+    def test_value_reports_each_separate_allowance(self):
+        def week(tool, limit, resets_at, used, cost):
+            return {**_history_period(tool, resets_at, used, cost, 1_000_000, []),
+                    "account": "acct", "limit_id": f"acct:{limit}", "plan": None}
+
+        report = build_value_report({"pricing_basis": "test", "periods": [
+            week("Agy", "Gemini:1w", "2026-12-19T00:00:00Z", 100, 2000.0),
+            week("Agy", "Claude and GPT:1w", "2026-12-22T00:00:00Z", 75, 30.0),
+            # Claude's Fable week is a cap within its main week.
+            week("Claude Code", "1w", "2026-12-22T00:00:00Z", 60, 1200.0),
+            week("Claude Code", "Fable:1w", "2026-12-22T00:00:00Z", 40, 200.0),
+        ]}, {"Gemini": ("ultra_200", 199.99), "Claude Code": ("max_20x", 200)})
+
+        assert [(item["tool"], item["allowance"], item["used_pct"]) for item in report["tools"]] == [
+            ("Agy", "Claude and GPT", 75), ("Agy", "Gemini", 100), ("Claude Code", None, 60)]
+        capsys = self.capsys
+        print_value_report(report)
+        assert re.search(r"Agy \(Gemini\)\s+acct\s+ultra_200\s+\$200", capsys.readouterr().out)
 
     def test_window_without_periods_is_priced_from_a_sibling_window(self):
         def snapshot(minute, short, week, plan="plus", short_reset="2026-11-01T05:00:00Z"):
@@ -1098,7 +1139,7 @@ class TestQuota(Case):
             _history_period("Codex", "2026-09-30T00:00:00Z", 10, 3.0, 5_000_000, []),
         ]}
 
-        report = build_value_report(history, {"Claude Code": ("max_20x", 200), "Gemini": ("ultra", 250)})
+        report = build_value_report(history, {"Claude Code": ("max_20x", 200), "Gemini": ("ultra_200", 199.99)})
 
         agy, claude = report["tools"]
         assert claude["resets_at"] == "2026-09-29T13:00:00Z"
@@ -1109,5 +1150,5 @@ class TestQuota(Case):
         assert claude["effective_usd_per_million_tokens"] == approx(
             1.0 / claude["api_equivalent_multiple"]
         )
-        assert agy["plan"] == "ultra"
+        assert agy["plan"] == "ultra_200"
         assert agy["pricing_flags"] == ["fallback_pricing"]
