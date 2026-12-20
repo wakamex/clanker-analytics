@@ -23,21 +23,23 @@ A break, such as a provider cutting its limits or the account changing plan, sca
 model's value per point by one factor. It is searched for at every unit boundary that leaves
 BREAK_MIN_UNITS on each side, with each model's own value kept free: one term, the rise the
 fit expects from the boundary on, improves the fit by an F statistic, and the boundary with
-the largest is the candidate. Units are weighted by one over the square root of their
+the largest is the candidate. Cache reads have one value of their own beside the models',
+since a limit can count them at less than their list price, and the user's own share of them
+shifts: without it, such a shift passes for a change of limits. Units are weighted by one over the square root of their
 expected rise, since their noise grows with it, and decorrelated by the correlation of
 neighboring units' residuals, measured with the candidate break taken out, since a break
 left in passes for correlation.
 The p-value is the share of windows simulated without a break whose own largest F reaches
 the recorded one, each put through the same steps, correlation included. A simulated window
-is the residuals of the one fit without a break, divided by the square root of one less
-their unit's leverage, with random signs, and correlated again. The residuals of the fits on
+is the residuals of the one fit without a break, divided by one less their unit's leverage
+(HC3), with random signs, and correlated again. The residuals of the fits on
 each side of the candidate would be too small: the best of many boundaries absorbs noise.
 Breaks are added one at a time (Bai and Perron 1998): each step searches every stretch the
 breaks so far leave, and the strongest break counts if its p-value is below BREAK_ALPHA over
-the number of stretches. Each break then moves to its best boundary between its neighbors,
-and its date has a 95% range of the boundaries whose fits leave little more residual than
-its own there, by a likelihood ratio scaled by the long-run variance of the residuals times
-the change in fit (Bai 1997; Hansen 2000).
+the number of stretches. A break's date has a 95% range, taken between its neighbors, of
+the boundaries whose fits leave little more residual than its own there, by a likelihood
+ratio scaled by the long-run variance of the residuals times the change in fit (Bai 1997;
+Hansen 2000).
 """
 
 from __future__ import annotations
@@ -451,7 +453,7 @@ class _Stretch:
         signs replaced, and correlated again."""
         residuals = self._fit(self.b[None], correlation)[0][0]
         leverage = np.minimum(np.diag(self._design(correlation)[0]), 0.99)
-        return _correlated(residuals / np.sqrt(1 - leverage) * signs, correlation)
+        return _correlated(residuals / (1 - leverage) * signs, correlation)
 
     def _calibrate(self) -> float:
         """The correlation behind the one measured, which fitting the models and the best
@@ -491,12 +493,6 @@ def _long_run_variance(series: np.ndarray) -> float:
     return max(0.0, float(centered @ centered / n + 2 * sum(
         (1 - lag / (lags + 1)) * (centered[lag:] @ centered[:-lag]) / n
         for lag in range(1, lags + 1))))
-
-
-def place_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> int:
-    """A stretch's best boundary for one break."""
-    stretch = _Stretch(a, b, rng)
-    return int(stretch.splits[stretch.f(stretch.b[None], stretch.correlation)[0].argmax()])
 
 
 def break_range(a: np.ndarray, b: np.ndarray, split: int,
@@ -558,9 +554,9 @@ def value_change(a: np.ndarray, b: np.ndarray, split: int,
 
 def find_breaks(a: np.ndarray, b: np.ndarray,
                 rng: np.random.Generator) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """The breaks in time order, each at its best boundary between its neighbors with its
-    95% range and the change in value per point, and the whole window's own most likely
-    break, which stands for a window without one."""
+    """The breaks in time order, each with the 95% range of its date and the change in value
+    per point, and the whole window's own most likely break, which stands for a window
+    without one."""
     n = len(b)
     edges = [0, n]
     searched: dict[tuple[int, int], dict[str, Any] | None] = {}
@@ -585,14 +581,6 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
     whole = searched[0, n]
     if whole is None:
         return [], None
-    # Each break moves to its best boundary between its neighbors, in time order, so breaks
-    # stay ordered and at least BREAK_MIN_UNITS apart. Ranges follow the final places and
-    # move none of them.
-    tests = [accepted[split] for split in edges[1:-1]]
-    for place in range(1, len(edges) - 1):
-        start, stop = edges[place - 1], edges[place + 1]
-        edges[place] = start + place_break(a[start:stop], b[start:stop], rng)
-
     def described(start: int, split: int, stop: int, tested: dict[str, Any]) -> dict[str, Any]:
         part = a[start:stop], b[start:stop], split - start, rng
         earliest, latest = break_range(*part)
@@ -602,7 +590,7 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
                 "at_edge": not BREAK_MIN_UNITS < split < n - BREAK_MIN_UNITS,
                 "value_change": change, "value_change_low": low, "value_change_high": high}
 
-    found = [described(*edges[place - 1:place + 2], tests[place - 1])
+    found = [described(*edges[place - 1:place + 2], accepted[edges[place]])
              for place in range(1, len(edges) - 1)]
     return found, described(0, whole["split"], n, whole)
 
@@ -613,7 +601,8 @@ def _per_point(coefficient: float) -> float | None:
 
 def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, bucket_id: str,
                start: datetime | None, end: datetime | None, points: float = 5,
-               seed: int = 0, kinds: bool = False, breaks: bool = False) -> dict[str, Any]:
+               seed: int = 0, kinds: bool = False, breaks: bool = False,
+               any_cause: bool = False) -> dict[str, Any]:
     series = account_readings(connection, provider, bucket_id, start, end)
     tool = PROVIDER_TO_TOOL[provider]
     intervals = reading_intervals(series)
@@ -691,7 +680,10 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
     if kinds:
         result["kinds"] = kind_check(names, spend, kind_spend, read_spend, model_mix, b, rng)
     if breaks:
-        found, first = find_breaks(a, b, rng)
+        # With any_cause, a shift in the share of cache reads counts as a break too.
+        tested = a if any_cause else np.hstack([
+            np.maximum(a - read_spend, 0.0), read_spend.sum(axis=1, keepdims=True)])
+        found, first = find_breaks(tested, b, rng)
         result["breaks"] = {"breaks": [], "largest": None, "segments": []}
         if first:
             edges = [0, *(result["split"] for result in found), len(b)]

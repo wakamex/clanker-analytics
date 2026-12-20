@@ -21,14 +21,16 @@ def _text(moment: datetime) -> str:
 
 
 class TestModelRates(Case):
-    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3, limit_cuts=()):
+    def _pool(self, read_weight=1.0, mix_minutes=60, opus_alone=0.3, limit_cuts=(),
+              output_shares=((START, (0.05, 0.6)),)):
         """Two accounts on one plan, each in use half of every day for three weeks, read
         every five minutes in whole points a minute behind their usage. Each mix_minutes
         runs a random mix of the two models, or Opus alone with probability opus_alone.
         Their weeks reset on different days. Each request's cost is output, in a share drawn
         for the stretch, and cache reads; the limit counts a dollar of cache reads as
         read_weight dollars of output. limit_cuts lists (time, factor): from each time, the
-        same usage takes factor times the points."""
+        same usage takes factor times the points. output_shares lists (time, range): from
+        each time, stretches draw their share of output from that range."""
         rng = np.random.default_rng(1)
         quota = connect(self.tmp_path / "quota.sqlite3")
         tokens = duckdb.connect()
@@ -52,7 +54,8 @@ class TestModelRates(Case):
                 # Each stretch runs its own mix of the two models.
                 mix = {model: rng.uniform(0, 1) for model in PRICES}
                 # The stretch's share of output, so that a unit's kinds vary between units.
-                output_share = rng.uniform(0.05, 0.6)
+                output_share = rng.uniform(*next(
+                    shares for at, shares in reversed(output_shares) if now >= at))
                 if rng.random() < opus_alone:
                     mix["claude-sonnet-5-5"] = 0.0
             for model, price in PRICES.items():
@@ -147,28 +150,23 @@ class TestModelRates(Case):
         for result, truth in zip(found, (60, 85)):
             assert result["earliest"] <= truth <= result["latest"]
 
-    def test_ranges_leave_three_placed_breaks_where_they_are(self):
-        # Placing this window's breaks a second time would put the first two on one boundary.
-        rng = np.random.default_rng(1017846)
-        breaks = np.sort(rng.choice(np.arange(12, 89), 3, replace=False))
-        a = rng.exponential(1, (100, 2))
-        level = a @ np.array([1.0, 0.5])
-        for split in breaks:
-            level[split:] *= rng.choice([0.4, 0.6, 1.6, 2.5])
-        b = level + rng.normal(0, 0.35, 100) * level
-        first, second, third = (int(split) for split in breaks)
-        searches = {100: second, second: first, 100 - second: third - second}
-        self.monkeypatch.setattr(model_rates, "find_break", lambda part, rises, rng: {
-            "p_value": 0.001, "f": 10.0, "boundaries": 5, "split": searches[len(part)],
-        } if len(part) in searches else None)
+    def test_a_plan_change_keeps_its_place_when_the_models_change_with_it(self):
+        # From unit 90 every value per point falls twelvefold and most usage moves to another
+        # model, after a small change at unit 60.
+        rng = np.random.default_rng(8)
+        a = rng.exponential(1, (130, 3)) * [1.0, 0.1, 0.2] + 0.02
+        a[90:] = a[90:][:, [1, 0, 2]]
+        level = a @ np.array([1.0, 0.8, 0.5])
+        level[60:] *= 1.6
+        level[90:] *= 12
+        b = level * (1 + 0.15 * rng.normal(size=130))
 
         found, _ = model_rates.find_breaks(a, b, rng)
 
         splits = [result["split"] for result in found]
+        assert splits == sorted(splits) and 90 in splits
         assert all(later - earlier >= model_rates.BREAK_MIN_UNITS
-                   for earlier, later in zip([0, *splits], [*splits, 100]))
-        for result in found:
-            assert result["earliest"] <= result["split"] <= result["latest"]
+                   for earlier, later in zip([0, *splits], [*splits, 130]))
 
     def test_a_break_is_found_through_a_change_of_models(self):
         # Usage moves to other models at the same time as every value per point halves.
@@ -185,6 +183,20 @@ class TestModelRates(Case):
         assert found["earliest"] <= 40 <= found["latest"]
         assert found["value_change_low"] < 0.5 < found["value_change_high"]
         assert found["value_change_high"] < 0.75
+
+    def test_a_shift_in_cache_reads_is_a_break_only_with_any_cause(self):
+        # The limit counts a dollar of cache reads as a fifth of a dollar of output, and their
+        # share of usage falls from most of it to little on day 10.
+        quota, tokens = self._pool(read_weight=0.2, output_shares=(
+            (START, (0.05, 0.3)), (START + timedelta(days=10), (0.6, 0.9))))
+
+        def breaks(**options):
+            return model_rates.fit_window(tokens, quota, "anthropic", "1w", None, None,
+                                          breaks=True, **options)["breaks"]["breaks"]
+
+        assert breaks() == []
+        [found] = breaks(any_cause=True)
+        assert found["value_change_high"] < 0.8
 
     def test_a_break_does_not_pass_for_correlation(self):
         rng = np.random.default_rng(5)

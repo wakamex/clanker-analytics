@@ -3175,7 +3175,8 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
                       for value in (args.start, args.end))
         with connect(Path(args.quota_db)) as quota_db:
             results = [fit_window(db, quota_db, *window.split(":", 1), start, end, args.points,
-                                  kinds=args.kinds, breaks=args.breaks)
+                                  kinds=args.kinds, breaks=args.breaks or args.any_cause,
+                                  any_cause=args.any_cause)
                        for window in args.window or DEFAULT_RATE_WINDOWS]
         if args.json:
             print(json.dumps(results, indent=2))
@@ -3474,6 +3475,9 @@ def main(argv: list[str] | None = None):
     rates.add_argument("--breaks", action="store_true",
                        help="Also find the most likely date the values per point changed, such "
                             "as a cut in the provider's limits, and test it")
+    rates.add_argument("--any-cause", action="store_true",
+                       help="Like --breaks, but also count a change in value that a shift in "
+                            "your own share of cache reads explains")
     rates.add_argument("--from", dest="start", metavar="DATE",
                        help="Fit readings from this UTC date or time")
     rates.add_argument("--to", dest="end", metavar="DATE",
