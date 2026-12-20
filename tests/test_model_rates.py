@@ -170,11 +170,36 @@ class TestModelRates(Case):
         for result in found:
             assert result["earliest"] <= result["split"] <= result["latest"]
 
-    def test_a_break_stays_put_in_a_stretch_too_short_to_move_within(self):
-        a, b = np.ones((25, 12)), np.ones(25)
+    def test_a_break_is_found_through_a_change_of_models(self):
+        # Usage moves to other models at the same time as every value per point halves.
+        rng = np.random.default_rng(3)
+        a = rng.exponential(1, (80, 4)) + 0.2
+        a[45:, 0] = 0
+        a[:30, 3] = 0
+        level = a @ np.array([1.0, 0.5, 0.3, 0.8])
+        level[40:] *= 2
+        b = level * (1 + 0.2 * rng.normal(size=80))
 
-        assert model_rates.place_break(a, b, 9) == 9
-        assert model_rates.break_range(a, b, 9) == (9, 9)
+        [found], _ = model_rates.find_breaks(a, b, rng)
+
+        assert found["earliest"] <= 40 <= found["latest"]
+        assert found["value_change_low"] < 0.5 < found["value_change_high"]
+        assert found["value_change_high"] < 0.75
+
+    def test_a_break_does_not_pass_for_correlation(self):
+        rng = np.random.default_rng(5)
+        a = rng.exponential(1, (160, 2)) + 0.2
+        level = a @ np.array([1.0, 0.5])
+        level[80:] *= 3
+
+        independent = model_rates._Stretch(a, level * (1 + 0.2 * rng.normal(size=160)), rng)
+        noise = rng.normal(size=160)
+        for unit in range(1, 160):
+            noise[unit] += 0.6 * noise[unit - 1]
+        correlated = model_rates._Stretch(a, level * (1 + 0.2 * noise), rng)
+
+        assert abs(independent.correlation) < 0.2
+        assert 0.4 < correlated.correlation < 0.8
 
     def test_finds_no_break_in_unchanged_limits(self):
         quota, tokens = self._pool()
@@ -184,7 +209,7 @@ class TestModelRates(Case):
 
         assert report["breaks"] == [] and report["largest"]["p_value"] >= 0.05
 
-    def test_a_break_names_the_models_whose_ranges_moved(self):
+    def test_a_break_prints_its_size_and_the_mix_of_usage_on_each_side(self):
         def model(low, high):
             return {"model": "m", "api_usd": 50.0, "units": 10, "usd_per_point": (low + high) / 2,
                     "usd_per_point_low": low, "usd_per_point_high": high}
@@ -192,20 +217,23 @@ class TestModelRates(Case):
         def printed(before, after):
             found = {"from": "2026-10-09T08:00:00Z", "earliest": "2026-10-05T19:39:00Z",
                      "latest": "2026-10-12T02:26:00Z", "p_value": 0.01, "boundaries": 100,
-                     "at_edge": False}
+                     "at_edge": False, "value_change": 0.5, "value_change_low": 0.4,
+                     "value_change_high": 0.6}
             out = io.StringIO()
             with redirect_stdout(out):
                 model_rates.print_breaks({"breaks": [found], "largest": found, "segments": [
                     {"from": "2026-08-20T18:41:00Z", "api_usd": 50.0, "points": 5.0,
-                     "models": [before]},
-                    {"from": found["from"], "api_usd": 50.0, "points": 5.0, "models": [after]}]})
+                     "models": [before], "token_kind_shares": {"cache_read": 0.6, "output": 0.1}},
+                    {"from": found["from"], "api_usd": 50.0, "points": 5.0, "models": [after],
+                     "token_kind_shares": {"cache_read": 0.3, "output": 0.2}}]})
             return out.getvalue()
 
         apart = printed(model(10, 12), model(4, 6))
         overlapping = printed(model(10, 40), model(9, 11))
 
-        assert "BREAK:" in apart and "MOVED" in apart
-        assert "no single model's range moved" in overlapping and "MOVED" not in overlapping
+        assert "value per point x0.50 (95% x0.40 to x0.60 at that date)" in apart
+        assert "cache read 60% and 30%, output 10% and 20%" in apart
+        assert "MOVED" in apart and "MOVED" not in overlapping
 
     def test_units_are_cut_by_usage_and_stop_at_an_unusable_interval(self):
         at = [START + timedelta(hours=hour) for hour in range(6)]

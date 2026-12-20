@@ -19,26 +19,25 @@ block length is chosen from the data (Politis and White 2004, with the 2009 corr
 Each model's fit is checked against the units it had to itself, and against fits of each
 half of the window, which show a value that changed within it.
 
-A break, such as a provider cutting its limits, is searched for at every unit boundary that
-leaves BREAK_MIN_UNITS on each side, or two more than the models in use: fitting the units before and after a boundary apart
-improves on one fit by an F statistic, and the boundary with the largest is the candidate.
-Its p-value is the share of windows simulated without a break whose own largest F reaches
-it, which accounts for searching every boundary. Units are weighted by one over the square
-root of their expected rise, since their noise grows with it. A simulated window is the one
-fit's residuals each times a multiplier that varies smoothly from unit to unit (a dependent wild
-bootstrap, Shao 2010), which keeps both each unit's own residual size, which grows with its
-usage and differs between plans, and the residuals' correlation from one unit to the next.
-The residuals are first divided by one less their unit's leverage (HC3), since a fit bends
-toward the units that weigh most in it and leaves them small residuals. The multipliers
-vary over the residuals' expected block length in the fits on each side of the candidate,
-where a real break does not pass for correlation, and over BREAK_MIN_BLOCK units at least:
-a stretch of a few dozen units is too short to show the correlation its units have.
+A break, such as a provider cutting its limits or the account changing plan, scales every
+model's value per point by one factor. It is searched for at every unit boundary that leaves
+BREAK_MIN_UNITS on each side, with each model's own value kept free: one term, the rise the
+fit expects from the boundary on, improves the fit by an F statistic, and the boundary with
+the largest is the candidate. Units are weighted by one over the square root of their
+expected rise, since their noise grows with it, and decorrelated by the correlation of
+neighboring units' residuals, measured with the candidate break taken out, since a break
+left in passes for correlation.
+The p-value is the share of windows simulated without a break whose own largest F reaches
+the recorded one, each put through the same steps, correlation included. A simulated window
+is the residuals of the one fit without a break, divided by the square root of one less
+their unit's leverage, with random signs, and correlated again. The residuals of the fits on
+each side of the candidate would be too small: the best of many boundaries absorbs noise.
 Breaks are added one at a time (Bai and Perron 1998): each step searches every stretch the
 breaks so far leave, and the strongest break counts if its p-value is below BREAK_ALPHA over
 the number of stretches. Each break then moves to its best boundary between its neighbors,
 and its date has a 95% range of the boundaries whose fits leave little more residual than
-its own there, by a likelihood ratio scaled by the long-run variance of the residuals times the
-change in fit (Bai 1997; Hansen 2000).
+its own there, by a likelihood ratio scaled by the long-run variance of the residuals times
+the change in fit (Bai 1997; Hansen 2000).
 """
 
 from __future__ import annotations
@@ -80,11 +79,10 @@ LAG_SHARE = 0.1
 BREAK_MIN_UNITS = 10
 BREAK_DRAWS = 999
 BREAK_ALPHA = 0.05
-# The fewest units the simulated windows' multipliers vary over. Neighboring units' residuals
-# correlate at 0.35 to 0.45 on recorded windows.
-BREAK_MIN_BLOCK = 3
 # The least expected rise a unit is weighted by, as a share of the stretch's mean.
 BREAK_LEVEL_FLOOR = 0.05
+# The correlations of neighboring units' residuals the break test tells apart.
+BREAK_CORRELATIONS = np.round(np.arange(-0.5, 0.91, 0.05), 2)
 # The 95% critical value of the likelihood ratio for a break's location (Hansen 2000).
 BREAK_RANGE_LR = 7.35
 # Stretches between breaks whose overall values per point differ more than this many times
@@ -366,87 +364,123 @@ def _joint_fit(a: np.ndarray, b: np.ndarray,
     return estimate, low, high, mean_block
 
 
-def _prefix_rss(a: np.ndarray, rises: np.ndarray) -> np.ndarray:
-    """The least-squares residual sum of squares of each prefix of the units, for each row
-    of rises."""
-    inverse = np.linalg.pinv(np.cumsum(a[:, :, None] * a[:, None, :], axis=0), hermitian=True)
-    xty = np.cumsum(a * rises[:, :, None], axis=1)
-    fitted = np.einsum("dni,nij,dnj->dn", xty, inverse, xty)
-    return np.maximum(np.cumsum(rises * rises, axis=1) - fitted, 0.0)
+def _decorrelated(rises: np.ndarray, correlation: float) -> np.ndarray:
+    """Series along the last axis less correlation times their previous value."""
+    out = rises.copy()
+    out[..., 1:] -= correlation * rises[..., :-1]
+    out[..., 0] *= math.sqrt(1 - correlation ** 2)
+    return out
 
 
-def _split_rss(a: np.ndarray, rises: np.ndarray, splits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """For each row of rises, the residual sum of squares of one fit, and of the fits before
-    and after each boundary of splits."""
-    before = _prefix_rss(a, rises)
-    after = _prefix_rss(a[::-1], rises[:, ::-1])[:, ::-1]
-    return before[:, -1], before[:, splits - 1] + after[:, splits]
+def _correlated(noise: np.ndarray, correlation: float) -> np.ndarray:
+    """The series _decorrelated turns into these rows."""
+    out = noise.copy()
+    out[:, 0] /= math.sqrt(1 - correlation ** 2)
+    for unit in range(1, out.shape[1]):
+        out[:, unit] += correlation * out[:, unit - 1]
+    return out
 
 
-def _largest_f(a: np.ndarray, rises: np.ndarray,
-               splits: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """For each row of rises, the F statistic of fitting the units before and after a
-    boundary apart, at the boundary of splits where it is largest, and that boundary."""
-    n, p = a.shape
-    one, split = _split_rss(a, rises, splits)
-    f = (one[:, None] - split) / p / np.maximum(split, 1e-12) * (n - 2 * p)
-    return f.max(axis=1), splits[f.argmax(axis=1)]
+class _Stretch:
+    """A stretch of units as the break test sees them: weighted, with one term per boundary
+    for every model's rise changing by one factor from there on."""
 
+    def __init__(self, a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> None:
+        a = a[:, a.any(axis=0)]
+        self.n, self.p = a.shape
+        self.splits = np.arange(BREAK_MIN_UNITS, self.n - BREAK_MIN_UNITS + 1)
+        self.searchable = self.p > 0 and len(self.splits) > 0 and self.n > self.p + 2
+        if not self.searchable:
+            return
+        self.rng = rng
+        expected = a @ nnls(a, b)
+        # A unit's noise grows with its rise.
+        weight = 1 / np.sqrt(np.maximum(expected,
+                                        max(BREAK_LEVEL_FLOOR * expected.mean(), 1e-12)))
+        self.a, self.b, self.expected = a * weight[:, None], b * weight, expected * weight
+        self.terms = self.expected[:, None] * (np.arange(self.n)[:, None] >= self.splits)
+        self.designs: dict[float, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        self.correlation = self._calibrate()
 
-def _fits(a: np.ndarray, b: np.ndarray, split: int) -> tuple[np.ndarray, np.ndarray]:
-    """The change in coefficients from the units before a boundary to those after it, and
-    the residuals of the two fits."""
-    before, after = (np.linalg.lstsq(part, values, rcond=None)[0]
-                     for part, values in ((a[:split], b[:split]), (a[split:], b[split:])))
-    return after - before, b - np.concatenate([a[:split] @ before, a[split:] @ after])
+    def _design(self, correlation: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """At a correlation, the projection on the models' own rises, and each boundary's
+        term with them taken out and its sum of squares."""
+        if correlation not in self.designs:
+            a = _decorrelated(self.a.T, correlation).T
+            projection = a @ np.linalg.pinv(a)
+            terms = _decorrelated(self.terms.T, correlation).T
+            terms = terms - projection @ terms
+            self.designs[correlation] = (projection, terms,
+                                         np.maximum((terms * terms).sum(axis=0), 1e-12))
+        return self.designs[correlation]
 
+    def _fit(self, rises: np.ndarray,
+             correlation: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """For each row of rises, the residuals of the fit without a break, each boundary's
+        term's product with them, and the residual sum of squares with that term added."""
+        projection, terms, squares = self._design(correlation)
+        rises = _decorrelated(rises, correlation)
+        residuals = rises - rises @ projection
+        products = residuals @ terms
+        with_break = (residuals * residuals).sum(axis=1)[:, None] - products ** 2 / squares
+        return residuals, products, np.maximum(with_break, 1e-12)
 
-def wild_noise(residuals: np.ndarray, length: int, draws: int,
-               rng: np.random.Generator) -> np.ndarray:
-    """draws series of the residuals each times a dependent multiplier: a moving average of
-    length standard normals, scaled to unit variance, so the multipliers of nearby units
-    correlate and each unit keeps its own size."""
-    sums = np.cumsum(np.hstack([np.zeros((draws, 1)),
-                                rng.standard_normal((draws, len(residuals) + length - 1))]), axis=1)
-    return residuals * (sums[:, length:] - sums[:, :-length]) / math.sqrt(length)
+    def f(self, rises: np.ndarray, correlation: float) -> np.ndarray:
+        _, products, with_break = self._fit(rises, correlation)
+        return (products ** 2 / self._design(correlation)[2] / with_break
+                * (self.n - self.p - 1))
 
+    def residuals(self, rises: np.ndarray, correlation: float) -> tuple[np.ndarray, np.ndarray,
+                                                                       np.ndarray]:
+        """For each row of rises, the residuals with its best boundary's term added, that
+        boundary's place among splits, and the term's coefficient."""
+        residuals, products, with_break = self._fit(rises, correlation)
+        best = with_break.argmin(axis=1)
+        _, terms, squares = self._design(correlation)
+        coefficient = products[np.arange(len(rises)), best] / squares[best]
+        return residuals - coefficient[:, None] * terms[:, best].T, best, coefficient
 
-def _stabilized(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The units weighted by one over the square root of the rise the stretch's fit expects
-    of them, at least BREAK_LEVEL_FLOOR of its mean: a unit's noise grows with its rise, and
-    a plan worth five times more per point makes its units' rises five times smaller, which
-    unweighted would leave a change there small beside the noise of the other plan's units."""
-    fitted = a @ nnls(a, b)
-    weight = 1 / np.sqrt(np.maximum(fitted, max(BREAK_LEVEL_FLOOR * fitted.mean(), 1e-12)))
-    return a * weight[:, None], b * weight
+    def measured(self, rises: np.ndarray) -> np.ndarray:
+        """The lag-1 correlation of each row's residuals with its best break taken out."""
+        residuals, _, _ = self.residuals(rises, 0.0)
+        return ((residuals[:, 1:] * residuals[:, :-1]).sum(axis=1)
+                / np.maximum((residuals * residuals).sum(axis=1), 1e-12))
 
+    def simulated(self, signs: np.ndarray, correlation: float) -> np.ndarray:
+        """Rises without a break: the residuals of the fit without one, with their units'
+        signs replaced, and correlated again."""
+        residuals = self._fit(self.b[None], correlation)[0][0]
+        leverage = np.minimum(np.diag(self._design(correlation)[0]), 0.99)
+        return _correlated(residuals / np.sqrt(1 - leverage) * signs, correlation)
 
-def _margin(a: np.ndarray) -> int:
-    """The units a boundary leaves on each side: BREAK_MIN_UNITS, or more than the models in
-    use, so each side's fit has residuals."""
-    return max(BREAK_MIN_UNITS, int(a.any(axis=0).sum()) + 2)
+    def _calibrate(self) -> float:
+        """The correlation behind the one measured, which fitting the models and the best
+        break biases. The same map serves the recorded and the simulated windows."""
+        true = np.linspace(BREAK_CORRELATIONS[0], BREAK_CORRELATIONS[-1], 5)
+        signs = self.rng.choice([-1.0, 1.0], size=(100, self.n))
+        means = [self.measured(self.simulated(signs, value)).mean() for value in true]
+        self.known = (np.maximum.accumulate(means) + 1e-9 * np.arange(len(true)), true)
+        return float(self.corrected(self.b[None])[0])
 
-
-def _boundaries(a: np.ndarray) -> np.ndarray:
-    return np.arange(_margin(a), len(a) - _margin(a) + 1)
+    def corrected(self, rises: np.ndarray) -> np.ndarray:
+        value = np.interp(self.measured(rises), *self.known)
+        return BREAK_CORRELATIONS[np.abs(value[:, None] - BREAK_CORRELATIONS).argmin(axis=1)]
 
 
 def find_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> dict[str, Any] | None:
     """The most likely break in a stretch of units and its p-value; None for a stretch too
-    short to search. Models without usage in the stretch are left out."""
-    a = a[:, a.any(axis=0)]
-    splits = _boundaries(a)
-    if not a.shape[1] or not len(splits):
+    short to search."""
+    stretch = _Stretch(a, b, rng)
+    if not stretch.searchable:
         return None
-    a, b = _stabilized(a, b)
-    (f,), (split,) = _largest_f(a, b[None], splits)
-    length = max(BREAK_MIN_BLOCK, round(block_length(_fits(a, b, split)[1])))
-    hat = a @ np.linalg.pinv(a)
-    residuals = (b - hat @ b) / (1 - np.minimum(np.diag(hat), 0.99))
-    # The one fit lies in every boundary's fits, so a simulated window's F is its noise's.
-    simulated, _ = _largest_f(a, wild_noise(residuals, length, BREAK_DRAWS, rng), splits)
-    return {"split": int(split), "f": float(f), "boundaries": len(splits),
-            "p_value": (1 + int((simulated >= f).sum())) / (BREAK_DRAWS + 1)}
+    recorded = stretch.f(stretch.b[None], stretch.correlation)[0]
+    rises = stretch.simulated(rng.choice([-1.0, 1.0], size=(BREAK_DRAWS, stretch.n)),
+                              stretch.correlation)
+    correlations = stretch.corrected(rises)
+    reached = sum(int((stretch.f(rises[correlations == value], value).max(axis=1)
+                       >= recorded.max()).sum()) for value in np.unique(correlations))
+    return {"split": int(stretch.splits[recorded.argmax()]), "f": float(recorded.max()),
+            "p_value": (1 + reached) / (BREAK_DRAWS + 1), "boundaries": len(stretch.splits)}
 
 
 def _long_run_variance(series: np.ndarray) -> float:
@@ -459,44 +493,74 @@ def _long_run_variance(series: np.ndarray) -> float:
         for lag in range(1, lags + 1))))
 
 
-def place_break(a: np.ndarray, b: np.ndarray, split: int) -> int:
-    """A stretch's best boundary for one break, or split where the stretch is too short to
-    move within."""
-    a = a[:, a.any(axis=0)]
-    splits = _boundaries(a)
-    if not len(splits):
-        return split
-    a, b = _stabilized(a, b)
-    return int(splits[np.argmin(_split_rss(a, b[None], splits)[1][0])])
+def place_break(a: np.ndarray, b: np.ndarray, rng: np.random.Generator) -> int:
+    """A stretch's best boundary for one break."""
+    stretch = _Stretch(a, b, rng)
+    return int(stretch.splits[stretch.f(stretch.b[None], stretch.correlation)[0].argmax()])
 
 
-def break_range(a: np.ndarray, b: np.ndarray, split: int) -> tuple[int, int]:
+def break_range(a: np.ndarray, b: np.ndarray, split: int,
+                rng: np.random.Generator) -> tuple[int, int]:
     """The 95% range of a break's boundary: those whose fits leave at most BREAK_RANGE_LR
     times eta squared more residual than the break's own. Eta squared is the long-run
     variance of the residuals times the change in fit over that change's mean square (Bai
     1997; Hansen 2000), from the side of the break where it is larger: noise can differ many
     times over across a plan change, and the units between the break and a boundary can come
     from either side while the break's own place is uncertain."""
-    a = a[:, a.any(axis=0)]
-    splits = _boundaries(a)
-    if split not in splits:
-        return split, split
-    a, b = _stabilized(a, b)
-    apart = _split_rss(a, b[None], splits)[1][0]
-    coefficients, residuals = _fits(a, b, split)
-    change = a @ coefficients
+    stretch = _Stretch(a, b, rng)
+    place = int(np.flatnonzero(stretch.splits == split)[0])
+    residuals, products, with_break = stretch._fit(stretch.b[None], stretch.correlation)
+    _, terms, squares = stretch._design(stretch.correlation)
+    coefficient = products[0, place] / squares[place]
+    residuals = residuals[0] - coefficient * terms[:, place]
+    # The change is what the factor does to every unit, on both sides of the break.
+    change = coefficient * _decorrelated(stretch.expected, stretch.correlation)
     eta = max(_long_run_variance(change[side] * residuals[side])
               / max(float(np.mean(change[side] ** 2)), 1e-12)
               for side in (slice(0, split), slice(split, None)))
-    near = splits[apart <= apart[splits == split] + BREAK_RANGE_LR * eta]
+    near = stretch.splits[with_break[0] <= with_break[0, place] + BREAK_RANGE_LR * eta]
     return int(near.min()), int(near.max())
+
+
+def value_change(a: np.ndarray, b: np.ndarray, split: int,
+                 rng: np.random.Generator) -> tuple[float, float, float]:
+    """How many times the value per point before a boundary it is after it, and the 95% range
+    of that factor for this boundary. Every model's rise after the boundary is scaled by one
+    ratio, the one of a fine grid whose fit leaves the least residual. The range refits rises
+    simulated from that fit and its residuals, corrected for leverage, with random signs and
+    as correlated as the stretch's."""
+    stretch = _Stretch(a, b, rng)
+    a, b = stretch.a, stretch.b
+    ratios = np.geomspace(0.01, 100, 921)
+    inverse = np.linalg.pinv(a[:split].T @ a[:split]
+                             + ratios[:, None, None] ** 2 * (a[split:].T @ a[split:]),
+                             hermitian=True)
+
+    def fitted(rises: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        products = rises[:, :split] @ a[:split] + ratios[:, None, None] * (rises[:, split:]
+                                                                           @ a[split:])
+        values = products @ inverse
+        best = (products * values).sum(axis=2).argmax(axis=0)
+        return best, values[best, np.arange(len(rises))]
+
+    (best,), (values,) = fitted(b[None])
+    after = np.arange(stretch.n) >= split
+    scale = np.where(after, ratios[best], 1.0)
+    expected = a @ values * scale
+    terms = _decorrelated(np.vstack([a.T * scale, expected * after]), stretch.correlation).T
+    leverage = np.minimum((terms * np.linalg.pinv(terms).T).sum(axis=1), 0.99)
+    residuals = _decorrelated(b - expected, stretch.correlation) / np.sqrt(1 - leverage)
+    signs = rng.choice([-1.0, 1.0], size=(BREAK_DRAWS, stretch.n))
+    simulated, _ = fitted(expected + _correlated(residuals * signs, stretch.correlation))
+    low, high = np.percentile(1 / ratios[simulated], [2.5, 97.5])
+    return float(1 / ratios[best]), float(low), float(high)
 
 
 def find_breaks(a: np.ndarray, b: np.ndarray,
                 rng: np.random.Generator) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """The breaks in time order, each at its best boundary between its neighbors with its
-    95% range, and the whole window's own most likely break, which stands for a window
-    without one."""
+    95% range and the change in value per point, and the whole window's own most likely
+    break, which stands for a window without one."""
     n = len(b)
     edges = [0, n]
     searched: dict[tuple[int, int], dict[str, Any] | None] = {}
@@ -522,18 +586,21 @@ def find_breaks(a: np.ndarray, b: np.ndarray,
     if whole is None:
         return [], None
     # Each break moves to its best boundary between its neighbors, in time order, so breaks
-    # stay ordered and at least a search's margin apart. Ranges follow the final places and
+    # stay ordered and at least BREAK_MIN_UNITS apart. Ranges follow the final places and
     # move none of them.
     tests = [accepted[split] for split in edges[1:-1]]
     for place in range(1, len(edges) - 1):
         start, stop = edges[place - 1], edges[place + 1]
-        edges[place] = start + place_break(a[start:stop], b[start:stop], edges[place] - start)
+        edges[place] = start + place_break(a[start:stop], b[start:stop], rng)
 
     def described(start: int, split: int, stop: int, tested: dict[str, Any]) -> dict[str, Any]:
-        earliest, latest = break_range(a[start:stop], b[start:stop], split - start)
+        part = a[start:stop], b[start:stop], split - start, rng
+        earliest, latest = break_range(*part)
+        change, low, high = value_change(*part)
         return {"split": split, "earliest": earliest + start, "latest": latest + start,
                 "p_value": tested["p_value"], "boundaries": tested["boundaries"],
-                "at_edge": not _margin(a) < split < n - _margin(a)}
+                "at_edge": not BREAK_MIN_UNITS < split < n - BREAK_MIN_UNITS,
+                "value_change": change, "value_change_low": low, "value_change_high": high}
 
     found = [described(*edges[place - 1:place + 2], tests[place - 1])
              for place in range(1, len(edges) - 1)]
@@ -634,6 +701,10 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
                 return {"from": _time_text(intervals[start][0]),
                         "api_usd": float(spend[start:stop].sum()),
                         "points": float(b[start:stop].sum()),
+                        "token_kind_shares": {
+                            kind: float(share) for kind, share in zip(
+                                TOKEN_KINDS, kind_spend[start:stop].sum(axis=0)
+                                / max(kind_spend[start:stop].sum(), 1e-12))},
                         "models": [{"model": name,
                                     "api_usd": float(spend[start:stop, index].sum()),
                                     "units": int((spend[start:stop, index] > 0).sum()),
@@ -647,7 +718,9 @@ def fit_window(token_db: Any, connection: sqlite3.Connection, provider: str, buc
                         # A change at a boundary may have happened in either unit beside it.
                         "earliest": _time_text(intervals[result["earliest"] - 1][0]),
                         "latest": _time_text(intervals[result["latest"]][1]),
-                        **{key: result[key] for key in ("p_value", "boundaries", "at_edge")}}
+                        **{key: result[key] for key in (
+                            "p_value", "boundaries", "at_edge", "value_change",
+                            "value_change_low", "value_change_high")}}
 
             result["breaks"] = {
                 "breaks": [described(result) for result in found],
@@ -788,8 +861,10 @@ def print_breaks(report: dict[str, Any]) -> None:
     def located(found: dict[str, Any]) -> str:
         edge = ", at the edge of the search" if found["at_edge"] else ""
         return (f"{when(found['from'])} (95% between {when(found['earliest'])} and "
-                f"{when(found['latest'])}), p = {found['p_value']:.3f} over "
-                f"{found['boundaries']} boundaries{edge}")
+                f"{when(found['latest'])}), value per point x{found['value_change']:.2f} "
+                f"(95% x{found['value_change_low']:.2f} to x{found['value_change_high']:.2f} at "
+                f"that date), p = {found['p_value']:.3f} over {found['boundaries']} "
+                f"boundaries{edge}")
 
     if not report["largest"]:
         print("  too few units to search for a break")
@@ -802,14 +877,14 @@ def print_breaks(report: dict[str, Any]) -> None:
         # A model moved when it ran in a few units on each side and its ranges do not overlap.
         return (min(before["units"], after["units"]) >= BREAK_MOVED_UNITS
                 and apart(before, after))
+
     segments = report["segments"]
     for number, found in enumerate(report["breaks"]):
-        # A model moved at a break when its ranges in the parts on each side do not overlap.
-        shifted = [before["model"] for before, after in zip(segments[number]["models"],
-                                                          segments[number + 1]["models"])
-                 if moved(before, after)]
-        note = "" if shifted else ", though no single model's range moved"
-        print(f"  BREAK{note}: {located(found)}")
+        print(f"  BREAK: {located(found)}")
+        before, after = (segments[side]["token_kind_shares"] for side in (number, number + 1))
+        print("    share of usage, before and after: " + ", ".join(
+            f"{kind.replace('_', ' ')} {before[kind]:.0%} and {after[kind]:.0%}"
+            for kind in ("cache_read", "output")))
     rates = [part["api_usd"] / part["points"] for part in segments
              if part["points"] > 0 and part["api_usd"] > 0]
     if rates and max(rates) > BREAK_UNIT_SPREAD * min(rates):
