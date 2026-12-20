@@ -147,6 +147,35 @@ class TestModelRates(Case):
         for result, truth in zip(found, (60, 85)):
             assert result["earliest"] <= truth <= result["latest"]
 
+    def test_ranges_leave_three_placed_breaks_where_they_are(self):
+        # Placing this window's breaks a second time would put the first two on one boundary.
+        rng = np.random.default_rng(1017846)
+        breaks = np.sort(rng.choice(np.arange(12, 89), 3, replace=False))
+        a = rng.exponential(1, (100, 2))
+        level = a @ np.array([1.0, 0.5])
+        for split in breaks:
+            level[split:] *= rng.choice([0.4, 0.6, 1.6, 2.5])
+        b = level + rng.normal(0, 0.35, 100) * level
+        first, second, third = (int(split) for split in breaks)
+        searches = {100: second, second: first, 100 - second: third - second}
+        self.monkeypatch.setattr(model_rates, "find_break", lambda part, rises, rng: {
+            "p_value": 0.001, "f": 10.0, "boundaries": 5, "split": searches[len(part)],
+        } if len(part) in searches else None)
+
+        found, _ = model_rates.find_breaks(a, b, rng)
+
+        splits = [result["split"] for result in found]
+        assert all(later - earlier >= model_rates.BREAK_MIN_UNITS
+                   for earlier, later in zip([0, *splits], [*splits, 100]))
+        for result in found:
+            assert result["earliest"] <= result["split"] <= result["latest"]
+
+    def test_a_break_stays_put_in_a_stretch_too_short_to_move_within(self):
+        a, b = np.ones((25, 12)), np.ones(25)
+
+        assert model_rates.place_break(a, b, 9) == 9
+        assert model_rates.break_range(a, b, 9) == (9, 9)
+
     def test_finds_no_break_in_unchanged_limits(self):
         quota, tokens = self._pool()
 
