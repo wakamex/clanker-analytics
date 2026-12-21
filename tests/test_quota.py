@@ -313,6 +313,52 @@ class TestQuota(Case):
         assert bucket["forecast_basis"] == "fixed_window"
         assert bucket["lookbacks"][0]["quality"] == "collecting_history"
 
+    def test_manual_reset_with_unchanged_reset_time_starts_pace_over(self):
+        resets_at = "2026-12-25T14:00:00Z"
+        readings = [
+            ("2026-12-21T19:00:00Z", 70),
+            ("2026-12-21T19:45:00Z", 80),
+            ("2026-12-21T19:50:00Z", 90),
+            # A manual reset empties the week without moving its reset time.
+            ("2026-12-21T19:51:00Z", 0),
+            ("2026-12-21T20:30:00Z", 0),
+            ("2026-12-21T20:35:00Z", 5),
+            ("2026-12-21T20:40:00Z", 5),
+        ]
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                sample for when, used in readings
+                for sample in _claude_snapshot(when, used, resets_at, "acct")
+            ])
+            token_db = duckdb.connect()
+            token_db.execute("""
+                CREATE TABLE tokens (
+                    tool VARCHAR, model VARCHAR, rate_mode VARCHAR,
+                    total_tokens BIGINT, cost_usd DOUBLE, timestamp VARCHAR
+                )
+            """)
+            token_db.executemany(
+                "INSERT INTO tokens VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    ("Claude Code", "claude-opus-5-5", "default", 1000, 90.0,
+                     "2026-12-21T19:49:00Z"),
+                    ("Claude Code", "claude-opus-5-5", "default", 1000, 10.0,
+                     "2026-12-21T20:34:00Z"),
+                ],
+            )
+            report = build_report(quota_db, token_db, [parse_duration("1h")], "cost_usd",
+                                  include_inactive=True)
+
+        bucket = report["buckets"][0]
+        lookback = bucket["lookbacks"][0]
+        assert lookback["quality"] == "collecting_history"
+        assert lookback["available_seconds"] == 49 * 60
+        assert "quota_delta_pct" not in lookback
+        assert bucket["window_pace"]["quota_gained_pct"] == 5
+        assert bucket["window_pace"]["active_hours"] == approx(5 / 60)
+        assert bucket["token_calibration"]["window_start"] == "2026-12-21T19:50:00Z"
+        assert bucket["token_calibration"]["api_usd_per_quota_percentage_point"] == 2
+
     def test_pace_skips_a_login_that_was_switched_away_from(self):
         tmp_path = self.tmp_path
         with connect(tmp_path / "quota.sqlite3") as quota_db:
@@ -1078,6 +1124,61 @@ class TestQuota(Case):
              (10.0, "2026-12-01T00:02:00Z", 92, reset)])
         period, = build_quota_history(db, "cost_usd", "test-rate-card")["periods"]
         assert (period["manual_resets_before"], period["api_equivalent_cost_usd"]) == (0, 45)
+
+    def test_quota_history_splits_a_recorder_reset_reading_zero(self):
+        db = duckdb.connect()
+        db.execute("""
+            CREATE TABLE tokens (
+                tool VARCHAR, model VARCHAR, rate_mode VARCHAR, source_kind VARCHAR,
+                input_tokens BIGINT, output_tokens BIGINT, cache_write_tokens BIGINT,
+                cache_read_tokens BIGINT, total_tokens BIGINT, cost_usd DOUBLE,
+                timestamp VARCHAR, quota_used_pct DOUBLE, quota_resets_at BIGINT,
+                quota_window_minutes INTEGER, quota_limit_id VARCHAR, billing VARCHAR,
+                pricing VARCHAR
+            )
+        """)
+        db.executemany(
+            "INSERT INTO tokens VALUES ('Claude Code', 'claude-opus-5-5', '', 'native', "
+            "0, 0, 0, 0, 100, ?, ?, NULL, NULL, NULL, NULL, NULL, 'model-prices')",
+            [
+                (30.0, "2026-12-21T20:27:00Z"),
+                (5.0, "2026-12-21T20:29:00Z"),
+            ],
+        )
+        resets_at = "2026-12-25T14:00:00Z"
+
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                *_claude_snapshot("2026-12-21T20:27:57Z", 95.4, resets_at, "acct"),
+                *_claude_snapshot("2026-12-21T20:28:29Z", 0, resets_at, "acct"),
+            ])
+
+            # The first zero is the latest reading, yet it is still a manual reset:
+            # recorder snapshots are ordered by when the provider made them, unlike a
+            # stale quota reading embedded in a parallel session's log.
+            history = build_quota_history(db, "cost_usd", "test-rate-card", quota_db)
+            before, after = history["periods"]
+            assert (before["manual_resets_before"], before["used_pct"],
+                    before["api_equivalent_cost_usd"]) == (0, 95.4, 30)
+            assert (after["manual_resets_before"], after["used_pct"]) == (1, 0)
+            assert after["window_start"] == "2026-12-21T20:27:57Z"
+
+            bucket = {
+                "provider": "anthropic", "account_key": "acct", "bucket_id": "1w",
+                "window_seconds": 604800, "scope_id": "", "plan": "max_20x",
+            }
+            price = quota.history_calibration(
+                history["periods"], bucket, datetime(2026, 12, 21, 20, 29, tzinfo=timezone.utc))
+            assert (price["periods"], price["quota_pp"], price["api_usd"]) == (1, 95.4, 30)
+
+            insert_samples(quota_db, [
+                *_claude_snapshot("2026-12-21T20:35:00Z", 1, resets_at, "acct"),
+            ])
+            history = build_quota_history(db, "cost_usd", "test-rate-card", quota_db)
+
+        before, after = history["periods"]
+        assert (after["manual_resets_before"], after["used_pct"],
+                after["api_equivalent_cost_usd"]) == (1, 1, 5)
 
     def test_quota_history_names_the_plan_each_period_reported(self):
         tmp_path = self.tmp_path

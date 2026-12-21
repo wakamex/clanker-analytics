@@ -269,6 +269,14 @@ class TestModelRates(Case):
         assert [(rise, usable) for _, _, rise, usable in model_rates.reading_intervals(readings)] == [
             (1.0, True), (1.0, False), (-97.0, False), (1.0, True)]
 
+    def test_intervals_across_a_manual_reset_with_the_same_reset_time_are_unusable(self):
+        week = START + timedelta(days=7)
+        readings = {"a": [(START + timedelta(hours=hour), used, week, None)
+                          for hour, used in ((0, 80), (1, 95), (2, 0), (3, 2))]}
+
+        assert [(rise, usable) for _, _, rise, usable in model_rates.reading_intervals(readings)] == [
+            (15.0, True), (-95.0, False), (2.0, True)]
+
     def test_idle_rate_counts_only_time_long_after_usage(self):
         at = [START + timedelta(hours=hour) for hour in range(9)]
         # Usage in the first hour, a lagging rise an hour later, then an idle rise.

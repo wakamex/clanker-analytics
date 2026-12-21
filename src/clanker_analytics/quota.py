@@ -519,13 +519,45 @@ def latest_samples(connection: sqlite3.Connection) -> list[dict[str, Any]]:
     return [_sample_dict(row) for row in rows]
 
 
+def manual_reset_start(connection: sqlite3.Connection, current: dict[str, Any]) -> datetime | None:
+    """When the current fixed window was last emptied without moving its reset time.
+
+    The boundary is the last reading before the drop, so usage after it belongs to the
+    fresh allowance. Recorder snapshots are ordered by their provider time; a drop at the
+    latest reading is a reset even before another low reading confirms it.
+    """
+    if not current["resets_at"]:
+        return None
+    rows = connection.execute("""
+        SELECT effective_at, used_pct FROM quota_samples
+        WHERE provider = ? AND account_key = ? AND bucket_id = ?
+          AND scope_type = ? AND scope_id = ? AND effective_at <= ?
+          AND abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
+        ORDER BY effective_at, id
+    """, (
+        current["provider"], current["account_key"], current["bucket_id"],
+        current["scope_type"], current["scope_id"], current["effective_at"],
+        current["resets_at"],
+    )).fetchall()
+    start = None
+    for index in range(1, len(rows)):
+        before, after = rows[index - 1][1], rows[index][1]
+        if after > before - MANUAL_RESET_DROP:
+            continue
+        following = rows[index + 1][1] if index + 1 < len(rows) else None
+        if following is None or following <= before - MANUAL_RESET_DROP:
+            start = rows[index - 1][0]
+    return _parse_time(start) if start else None
+
+
 def historical_sample(connection: sqlite3.Connection, current: dict[str, Any],
-                      target: datetime) -> dict[str, Any] | None:
+                      target: datetime, segment_start: datetime | None) -> dict[str, Any] | None:
     segment_reset = (
         current["resets_at"]
         if current["window_kind"] == "fixed" or current["provider"] == "openai"
         else None
     )
+    segment_start_text = _time_text(segment_start) if segment_start else None
     row = connection.execute("""
         SELECT * FROM quota_samples
         WHERE provider = ? AND account_key = ? AND bucket_id = ?
@@ -534,24 +566,28 @@ def historical_sample(connection: sqlite3.Connection, current: dict[str, Any],
             ? IS NULL
             OR abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
           )
+          AND (? IS NULL OR effective_at > ?)
           AND id != ?
         ORDER BY effective_at DESC, id DESC
         LIMIT 1
     """, (
         current["provider"], current["account_key"], current["bucket_id"],
         current["scope_type"], current["scope_id"], _time_text(target),
-        segment_reset, segment_reset, current["id"],
+        segment_reset, segment_reset, segment_start_text, segment_start_text,
+        current["id"],
     )).fetchone()
     return _sample_dict(row) if row else None
 
 
 def oldest_segment_sample(connection: sqlite3.Connection,
-                          current: dict[str, Any]) -> dict[str, Any] | None:
+                          current: dict[str, Any],
+                          segment_start: datetime | None) -> dict[str, Any] | None:
     segment_reset = (
         current["resets_at"]
         if current["window_kind"] == "fixed" or current["provider"] == "openai"
         else None
     )
+    segment_start_text = _time_text(segment_start) if segment_start else None
     row = connection.execute("""
         SELECT * FROM quota_samples
         WHERE provider = ? AND account_key = ? AND bucket_id = ?
@@ -560,13 +596,14 @@ def oldest_segment_sample(connection: sqlite3.Connection,
             ? IS NULL
             OR abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
           )
+          AND (? IS NULL OR effective_at > ?)
           AND id != ?
         ORDER BY effective_at ASC, id ASC
         LIMIT 1
     """, (
         current["provider"], current["account_key"], current["bucket_id"],
         current["scope_type"], current["scope_id"], segment_reset, segment_reset,
-        current["id"],
+        segment_start_text, segment_start_text, current["id"],
     )).fetchone()
     return _sample_dict(row) if row else None
 
@@ -577,7 +614,8 @@ def account_labels(connection: sqlite3.Connection) -> dict[tuple[str, str], str]
             in connection.execute("SELECT provider, account_key, label FROM quota_accounts")}
 
 
-def window_pace(connection: sqlite3.Connection, current: dict[str, Any]) -> dict[str, Any] | None:
+def window_pace(connection: sqlite3.Connection, current: dict[str, Any],
+                segment_start: datetime | None) -> dict[str, Any] | None:
     """How fast an account used its current fixed quota window while it was in use.
 
     Every account is recorded whether or not it is in use, so use is read from the
@@ -589,12 +627,15 @@ def window_pace(connection: sqlite3.Connection, current: dict[str, Any]) -> dict
         return None
     reset = _parse_time(current["resets_at"])
     start = _time_text(reset - timedelta(seconds=current["window_seconds"]))
+    segment_start_text = _time_text(segment_start) if segment_start else None
     rows = connection.execute("""
         SELECT bucket_id, scope_type, scope_id, effective_at, used_pct, resets_at
         FROM quota_samples
         WHERE provider = ? AND account_key = ? AND effective_at >= ?
+          AND (? IS NULL OR effective_at > ?)
         ORDER BY bucket_id, scope_type, scope_id, effective_at, id
-    """, (current["provider"], current["account_key"], start)).fetchall()
+    """, (current["provider"], current["account_key"], start,
+          segment_start_text, segment_start_text)).fetchall()
     key = (current["bucket_id"], current["scope_type"], current["scope_id"])
 
     def this_window(row: sqlite3.Row) -> bool:
@@ -743,8 +784,31 @@ def history_calibration(periods: list[dict[str, Any]], bucket: dict[str, Any],
     if plan:
         candidates = [period for period in candidates
                       if plan_name(period.get("plan")) in (None, plan)]
+
+    # A manual reset completes its segment when the next one starts, even though both
+    # still carry the window's original reset time.
+    last_segments = {}
+    for period in periods:
+        resets = _parse_time(period["resets_at"])
+        if resets is None:
+            continue
+        key = (period["tool"], period["limit_id"], period["window_minutes"],
+               period.get("account"), round(resets.timestamp() / 300))
+        last_segments[key] = max(
+            last_segments.get(key, 0), period.get("manual_resets_before", 0))
+
+    def completed_period(period: dict[str, Any]) -> bool:
+        resets = _parse_time(period["resets_at"])
+        if resets and resets <= now:
+            return True
+        if resets is None:
+            return False
+        key = (period["tool"], period["limit_id"], period["window_minutes"],
+               period.get("account"), round(resets.timestamp() / 300))
+        return period.get("manual_resets_before", 0) < last_segments.get(key, 0)
+
     completed = [period for period in candidates
-                 if (_parse_time(period["resets_at"]) or now) <= now
+                 if completed_period(period)
                  and period["used_pct"] >= HISTORY_MIN_USED_PCT]
     measured = [period for period in completed if period["api_equivalent_cost_usd"] > 0]
     unaccounted = [period for period in completed if period["api_equivalent_cost_usd"] <= 0]
@@ -883,10 +947,11 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
         now = _parse_time(current["effective_at"])
         if now is None:
             continue
+        segment_start = manual_reset_start(connection, current)
         if current["account_key"] != in_use[current["provider"]][2]:
             hidden_bucket_count += 1
             reset = _parse_time(current["resets_at"])
-            pace = window_pace(connection, current)
+            pace = window_pace(connection, current, segment_start)
             # Its window is still running, so the quota it has left is still usable.
             if (pace and reset and reset > _parse_time(newest[current["provider"]])
                     and (include_inactive or pace["quota_gained_pct"] > 0)):
@@ -926,6 +991,8 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             if reset and current["window_seconds"]
             else None
         )
+        if window_start and segment_start:
+            window_start = max(window_start, segment_start)
         period_tokens = (
             _token_window(token_db, tool, window_start, now, cost_expression, model_patterns)
             if tool and window_start and window_start < now
@@ -937,10 +1004,11 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             api_usd_per_pp = period_tokens["api_cost_usd"] / current["used_pct"]
 
         intervals = []
-        oldest = oldest_segment_sample(connection, current)
+        oldest = oldest_segment_sample(connection, current, segment_start)
         oldest_time = _parse_time(oldest["effective_at"]) if oldest else None
         for seconds in requested:
-            past = historical_sample(connection, current, now - timedelta(seconds=seconds))
+            past = historical_sample(connection, current, now - timedelta(seconds=seconds),
+                                     segment_start)
             if not past:
                 available_seconds = max(
                     0, int((now - oldest_time).total_seconds())
@@ -1061,7 +1129,7 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             "window_kind": current["window_kind"],
             "window_seconds": current["window_seconds"],
             "plan": current["plan"],
-            "window_pace": window_pace(connection, current),
+            "window_pace": window_pace(connection, current, segment_start),
             "effective_at": current["effective_at"],
             "used_pct": current["used_pct"],
             "resets_at": current["resets_at"],
@@ -1121,6 +1189,7 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
 HISTORY_RECORDER_PROVIDERS = ("anthropic", "antigravity", "zai", "muse", "opencode", "cursor", "devin")
 
 QUOTA_OBSERVATION_COLUMNS = """
+    trust_drops BOOLEAN,
     tool VARCHAR,
     limit_id VARCHAR,
     window_minutes INTEGER,
@@ -1139,21 +1208,36 @@ def _recorder_observations(connection: sqlite3.Connection) -> list[tuple]:
         SELECT * FROM quota_samples
         WHERE provider IN ({placeholders})
           AND window_kind = 'fixed'
-          AND used_pct > 0
           AND resets_at IS NOT NULL
           AND window_seconds IS NOT NULL
+        ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at, id
     """, HISTORY_RECORDER_PROVIDERS).fetchall()
     observations = []
+    previous = {}
     for row in rows:
         sample = _sample_dict(row)
         reset = _parse_time(sample["resets_at"])
         observed = _parse_time(sample["effective_at"])
         if reset is None or observed is None:
             continue
+        key = (sample["provider"], sample["account_key"], sample["bucket_id"],
+               sample["scope_type"], sample["scope_id"])
+        include = sample["used_pct"] > 0
+        prior = previous.get(key)
+        if (not include and prior and prior["reset"]
+                and abs((reset - prior["reset"]).total_seconds()) <= 60
+                and sample["used_pct"] <= prior["used"] - MANUAL_RESET_DROP):
+            # A zero is the reading that proves a manual reset; other zero readings are
+            # only an unused window or its unchanged initial state.
+            include = True
+        previous[key] = {"used": sample["used_pct"], "reset": reset}
+        if not include:
+            continue
         limit_id = sample["bucket_id"]
         if sample["account_key"] != "default":
             limit_id = f"{sample['account_key']}:{limit_id}"
         observations.append((
+            True,
             PROVIDER_TO_TOOL[sample["provider"]],
             limit_id,
             sample["window_seconds"] // 60,
@@ -1229,6 +1313,7 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
     token_db.execute("""
         INSERT INTO quota_observations
         SELECT
+            false,
             tool,
             coalesce(nullif(quota_limit_id, ''), lower(tool)),
             quota_window_minutes,
@@ -1259,10 +1344,12 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             -- A manual reset, such as a banked reset, empties a window without moving its
             -- reset time: a reading far below the one before it in the same period, with
             -- the next reading low too. A stale reading logged by a parallel session is
-            -- followed by one back at the earlier level, or by none, so it starts no segment.
+            -- followed by one back at the earlier level, so it starts no segment. Recorded
+            -- snapshots are sequential, so a drop at their latest reading needs no confirmation.
             SELECT *, CASE WHEN used_pct <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
-                            AND lead(used_pct) OVER period
-                                <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
+                            AND (lead(used_pct) OVER period
+                                 <= lag(used_pct) OVER period - {MANUAL_RESET_DROP}
+                                 OR (trust_drops AND lead(used_pct) OVER period IS NULL))
                 THEN 1 ELSE 0 END as reset_here
             FROM canonical
             WINDOW period AS (
