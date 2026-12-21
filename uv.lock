@@ -16,7 +16,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "clanker-usage", specifier = ">=0.4.0" },
+    { name = "clanker-usage", specifier = ">=0.5.5" },
     { name = "duckdb", specifier = ">=1.5.0" },
     { name = "matplotlib", specifier = ">=3.9" },
     { name = "model-prices", specifier = ">=0.0.11" },
@@ -25,11 +25,11 @@ requires-dist = [
 
 [[package]]
 name = "clanker-usage"
-version = "0.4.0"
+version = "0.5.5"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/4c/f1/8cb33c965fdd363a5a42b51e7cdcb25af3d80097c1d11108f546bef65d51/clanker_usage-0.4.0.tar.gz", hash = "sha256:504818463b99834c1a5859518ba6741aa98b26f142bdebbb3bbe79a210ce1426", size = 45793, upload-time = "2026-10-19T15:20:54.063Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6f/52/33d99a73d2eb549c8587957dd0e40c505470c76921c995cce870b29c19ad/clanker_usage-0.5.5.tar.gz", hash = "sha256:7f028cf1a62c92967932255d9cfcfd9ab174e09c7f340ceef410bf79a34f08ea", size = 59074, upload-time = "2026-12-16T15:40:23.268Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/94/46/07090d63a32cbcb168544983f9b79953535c225aa6d7c5320bf87c0e57d8/clanker_usage-0.4.0-py3-none-any.whl", hash = "sha256:a9654c9256e7160e7a26df199c174a52d04c27c5844946086a5e511ca66ff7a3", size = 53626, upload-time = "2026-10-19T15:20:52.945Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/f2/ef30d0b4aa772e67d161fed9cf9e586d3e410297dca95a42b4c4b956e363/clanker_usage-0.5.5-py3-none-any.whl", hash = "sha256:3230c3e62ca4da6c5df2836353c4d5076f74e053da156cca83e1314df3083f5b", size = 71759, upload-time = "2026-12-16T15:40:22.397Z" },
 ]
 
 [[package]]
