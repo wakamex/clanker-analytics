@@ -151,6 +151,14 @@ def _write_aop_result(
 # ===========================================================================
 
 class TestSourceLoaders(Case):
+    def test_source_trees_are_found_on_first_use(self):
+        trees = [("Tool", Path("/sources"), "*.jsonl")]
+        self.monkeypatch.setattr(main_mod, "SOURCE_TREES", None)
+        self.monkeypatch.setattr(main_mod, "_home_trees", lambda: trees)
+
+        assert main_mod.source_trees() is trees
+        assert main_mod.source_trees() is trees
+
     def test_timestamps_become_utc_text_whatever_the_session_time_zone(self):
         db = duckdb.connect()
         db.execute("SET TimeZone = 'America/Toronto'")
@@ -923,7 +931,7 @@ class TestSourceLoaders(Case):
         (tmp / "new.jsonl").write_text("{}\n")
         self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
             tree[:1] + (self.tmp_path / ".gemini" / "tmp",) + tree[2:]
-            for tree in main_mod.SOURCE_TREES if tree[0] == "Gemini"])
+            for tree in main_mod.source_trees() if tree[0] == "Gemini"])
         self.monkeypatch.setattr(main_mod, "_WSL_HOMES", [])
 
         files, _, _ = main_mod.scan_source_files()
@@ -3371,6 +3379,24 @@ class TestDebugHooks(Case):
         assert result == 0
         assert captured["args"].command == "pace"
         assert captured["args"].periods == [300, 600, 900]
+
+    def test_pace_command_accepts_a_named_start_time_and_windows(self):
+        captured = {}
+
+        def fake_run(args, timer):
+            captured["args"] = args
+            return 0
+
+        with mock.patch("clanker_analytics.main._run", side_effect=fake_run):
+            result = main_mod.main([
+                "pace", "--since", "2026-12-25T11:15:00-05:00", "--quota-only",
+                "--window", "antigravity:Gemini:1w", "--window", "antigravity:Gemini:5h",
+            ])
+
+        assert result == 0
+        assert captured["args"].since.isoformat() == "2026-12-25T16:15:00+00:00"
+        assert captured["args"].window == ["antigravity:Gemini:1w", "antigravity:Gemini:5h"]
+        assert captured["args"].quota_only is True
 
     def test_commands_take_only_their_own_options(self):
         capsys = self.capsys

@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from urllib.parse import quote
 import subprocess
 import sys
 from typing import Any, Iterable
@@ -308,8 +309,13 @@ ANTIGRAVITY_RENAMES = (
 )
 
 
-def connect(path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+def connect(path: Path = DEFAULT_DB_PATH, read_only: bool = False) -> sqlite3.Connection:
     path = Path(path).expanduser()
+    if read_only:
+        uri = "file:" + quote(str(path.absolute())) + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True)
+        connection.row_factory = sqlite3.Row
+        return connection
     path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
@@ -501,7 +507,34 @@ def _sample_dict(row: sqlite3.Row) -> dict[str, Any]:
     return sample
 
 
-def latest_samples(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+def latest_samples(connection: sqlite3.Connection,
+                   windows: Iterable[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
+    if windows:
+        choices = " OR ".join("(provider = ? AND bucket_id = ?)" for _ in windows)
+        parameters = [part for window in windows for part in window]
+        rows = connection.execute(f"""
+            WITH keys AS (
+                SELECT provider, account_key, bucket_id, scope_type, scope_id,
+                       max(effective_at) AS effective_at
+                FROM quota_samples
+                WHERE {choices}
+                GROUP BY 1, 2, 3, 4, 5
+            )
+            SELECT q.* FROM keys k
+            JOIN quota_samples q
+              ON q.provider = k.provider AND q.account_key = k.account_key
+             AND q.bucket_id = k.bucket_id AND q.scope_type = k.scope_type
+             AND q.scope_id = k.scope_id AND q.effective_at = k.effective_at
+        """, parameters).fetchall()
+        latest = {}
+        for row in rows:
+            sample = _sample_dict(row)
+            key = (sample["provider"], sample["account_key"], sample["bucket_id"],
+                   sample["scope_type"], sample["scope_id"])
+            if key not in latest or sample["id"] > latest[key]["id"]:
+                latest[key] = sample
+        return sorted(latest.values(), key=lambda sample: (
+            sample["provider"], sample["bucket_id"], sample["scope_id"]))
     rows = connection.execute("""
         SELECT * FROM quota_samples q
         WHERE id = (
@@ -677,17 +710,25 @@ def window_pace(connection: sqlite3.Connection, current: dict[str, Any],
     }
 
 
-def last_used(connection: sqlite3.Connection) -> dict[tuple[str, str], str]:
+def last_used(connection: sqlite3.Connection,
+              providers: Iterable[str] | None = None) -> dict[tuple[str, str], str]:
     """When each account's quota last rose, in any of its windows."""
-    return {(provider, account): when for provider, account, when in connection.execute("""
+    filter_sql = ""
+    parameters: list[Any] = []
+    if providers is not None:
+        listed = list(providers)
+        filter_sql = "WHERE provider IN (" + ", ".join("?" for _ in listed) + ")"
+        parameters = listed
+    return {(provider, account): when for provider, account, when in connection.execute(f"""
         SELECT provider, account_key, max(effective_at) FROM (
             SELECT provider, account_key, effective_at, used_pct, lag(used_pct) OVER (
                 PARTITION BY provider, account_key, bucket_id, scope_type, scope_id
                 ORDER BY effective_at, id) AS previous
-            FROM quota_samples)
+            FROM quota_samples
+            {filter_sql})
         WHERE used_pct > previous
         GROUP BY 1, 2
-    """)}
+    """, parameters)}
 
 
 def _model_patterns(bucket: dict[str, Any]) -> list[str]:
@@ -918,12 +959,24 @@ def _derive_missing_prices(connection: sqlite3.Connection,
 
 def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Iterable[int],
                  cost_expression: str, include_inactive: bool = False,
-                 pricing_basis: str = "") -> dict[str, Any]:
-    assign_claude_accounts(connection)
+                 pricing_basis: str = "", since: datetime | None = None,
+                 quota_only: bool = False,
+                 windows: Iterable[str] | None = None,
+                 read_only: bool = False) -> dict[str, Any]:
+    window_keys = tuple(
+        (parts[0], parts[1]) for value in windows or ()
+        if len(parts := value.split(":", 1)) == 2
+    )
+    providers = {provider for provider, _ in window_keys}
+    if not read_only and (not window_keys or "anthropic" in providers):
+        assign_claude_accounts(connection)
     # Quota history needs the cache's quota columns; a table without them has no history.
-    columns = {row[0] for row in token_db.execute("DESCRIBE tokens").fetchall()}
-    history = (build_quota_history(token_db, cost_expression, pricing_basis, connection)["periods"]
-               if {"source_kind", "quota_used_pct", "pricing"} <= columns else [])
+    if quota_only:
+        history = []
+    else:
+        columns = {row[0] for row in token_db.execute("DESCRIBE tokens").fetchall()}
+        history = (build_quota_history(token_db, cost_expression, pricing_basis, connection)["periods"]
+                   if {"source_kind", "quota_used_pct", "pricing"} <= columns else [])
     report_time = datetime.now(timezone.utc)
     priced: list[dict[str, Any]] = []
     requested = sorted(set(lookbacks))
@@ -931,11 +984,16 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
     inactive_buckets = []
     hidden_bucket_count = 0
     collecting_bucket_count = 0
-    current_samples = latest_samples(connection)
+    current_samples = latest_samples(connection, window_keys or None)
     labels = account_labels(connection)
+    provider_accounts: dict[str, set[str]] = {}
+    for sample in current_samples:
+        provider_accounts.setdefault(sample["provider"], set()).add(sample["account_key"])
+    multiaccount = {provider for provider, accounts in provider_accounts.items() if len(accounts) > 1}
     # Only the account in use is paced against local usage, which is the one whose quota
-    # rose most recently; the others' local usage is not their own.
-    used = last_used(connection)
+    # rose most recently; the others' local usage is not their own. A provider with one
+    # account in view has no choice to make, so its whole history need not be scanned.
+    used = last_used(connection, multiaccount) if multiaccount else {}
     newest: dict[str, str] = {}
     in_use: dict[str, tuple[str, str, str]] = {}
     for sample in current_samples:
@@ -995,7 +1053,7 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             window_start = max(window_start, segment_start)
         period_tokens = (
             _token_window(token_db, tool, window_start, now, cost_expression, model_patterns)
-            if tool and window_start and window_start < now
+            if not quota_only and tool and window_start and window_start < now
             else None
         )
         api_usd_per_pp = None
@@ -1006,7 +1064,12 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
         intervals = []
         oldest = oldest_segment_sample(connection, current, segment_start)
         oldest_time = _parse_time(oldest["effective_at"]) if oldest else None
-        for seconds in requested:
+        current_lookbacks = requested
+        if since is not None:
+            since_seconds = int((now - since).total_seconds())
+            if since_seconds > 0:
+                current_lookbacks = sorted({*requested, since_seconds})
+        for seconds in current_lookbacks:
             past = historical_sample(connection, current, now - timedelta(seconds=seconds),
                                      segment_start)
             if not past:
@@ -1029,7 +1092,7 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             delta = current["used_pct"] - past["used_pct"]
             local = (
                 _token_window(token_db, tool, past_time, now, cost_expression, model_patterns)
-                if tool else None
+                if not quota_only and tool else None
             )
             actual_seconds = int((now - past_time).total_seconds())
             coverage = actual_seconds / seconds
@@ -1086,10 +1149,13 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
                     guidance = "on pace"
             intervals.append({
                 "requested_seconds": seconds,
+                "since_start": since is not None and seconds == since_seconds,
                 "elapsed_seconds": actual_seconds,
                 "lookback_fullness_pct": min(100.0, seconds / actual_seconds * 100),
                 "from": past["effective_at"],
                 "to": current["effective_at"],
+                "from_used_pct": past["used_pct"],
+                "to_used_pct": current["used_pct"],
                 "quota_delta_pct": delta,
                 "quota_delta_pp_per_hour": quota_rate,
                 "token_derived_pp_per_hour": token_pp_rate,
@@ -1176,7 +1242,10 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
     return {
         "schema_version": 1,
         "generated_at": _time_text(datetime.now(timezone.utc)),
+        "since": _time_text(since) if since else None,
         "bucket_filter": "all" if include_inactive else "active",
+        "quota_only": quota_only,
+        "windows": list(windows or []),
         "sample_bucket_count": len(current_samples),
         "hidden_bucket_count": hidden_bucket_count,
         "collecting_bucket_count": collecting_bucket_count,
@@ -1827,7 +1896,10 @@ def print_report(report: dict[str, Any], show_model_mix: bool = False) -> None:
             if interval["quality"] != "full":
                 continue
             has_full_lookback = True
-            period_label = format_duration(interval["requested_seconds"])
+            period_label = (
+                "since" if interval.get("since_start")
+                else format_duration(interval["requested_seconds"])
+            )
             quota_rate = interval["quota_delta_pp_per_hour"]
             token_rate = interval["token_derived_pp_per_hour"]
             cost_rate = interval["local_api_usd_per_hour"]
@@ -1856,6 +1928,8 @@ def print_report(report: dict[str, Any], show_model_mix: bool = False) -> None:
             else:
                 reason = "forecasting is unavailable"
             projection_unavailable.setdefault(reason, []).append(identity)
+    if report.get("since"):
+        print(f"pace since: {report['since']}")
     if targets:
         print("target pace: " + "; ".join(targets))
     if calibrations:

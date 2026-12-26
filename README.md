@@ -42,6 +42,9 @@ clanker-analytics throughput               # output tokens per second by day, wi
 clanker-analytics record-quota             # retain current provider quota percentages
 clanker-analytics pace                     # compare quota and local token pace at 1h, 6h, and 24h
 clanker-analytics pace 5m 10m 15m          # arbitrary human-readable periods
+clanker-analytics pace --since 2026-12-25T11:15:00-05:00   # pace since a named start time
+clanker-analytics pace --window antigravity:Gemini:1w      # only one quota window
+clanker-analytics pace --quota-only        # skip token logs; quota percentages and projections only
 clanker-analytics pace --json              # versioned machine-readable comparison
 clanker-analytics pace --all-buckets       # include inactive quota buckets
 clanker-analytics pace --model-mix         # include the model mix column
@@ -114,8 +117,13 @@ Each bucket in `pace --json` also carries a price for its window in `token_calib
 Below the lookbacks, a second table covers each account's current window of a day or longer, counting only the time that account was in use. `record-quota` records every Claude account clanker-usage has seen, from the document it keeps for each in `~/.cache/clanker-usage/claude/` (under `$XDG_CACHE_HOME` when set), besides the default login, so every account has snapshots whether or not it is in use. Use is therefore read from the quota itself: an account is in use over the stretches where any of its windows rose, with rises less than 30 minutes apart joined into one stretch so the flat readings between them count while usage stays inside one reported percentage point. `active h` is the hours of those stretches, `quota pp/h` the window's rise during them divided by those hours, and `vs even` compares it with using the whole window evenly, so `2.00x` on a weekly quota means the account would be used up in half a week of use. The account whose quota rose most recently is the one in use, and the lookbacks above pace only it against local usage. Other accounts stay in this table while their window is open and their quota rose during it, marked `last used` with the time of their last rise. Accounts are named by the local part of the login's email, which `record-quota` stores for the default Claude login, or by the start of the account key otherwise. `pace --json` carries the same figures as `window_pace` and `account_label` on each bucket, with accounts not in use under `inactive_buckets`.
 
 The default periods are `1h`, `6h`, and `24h`. Pass any positive integer with `m`, `h`, `d`, or `w`
-after the command, such as `pace 3h 7h`. Until enough snapshots have accumulated,
-the corresponding row says `collecting history`.
+after the command, such as `pace 3h 7h`, or pass `--since TIME` for a lookback from a named start
+time. A time without an offset is local time; use an ISO offset or `Z` for an exact zone. Repeat
+`--window PROVIDER:BUCKET` to restrict the report, such as `--window antigravity:Gemini:1w`. In the
+JSON report the added interval is marked `since_start` and carries `from_used_pct`, `to_used_pct`,
+`quota_delta_pp_per_hour`, and `estimated_exhaustion_at`. `--quota-only` leaves out local-token
+calibration and model mix, but does not scan or load token logs. Until enough snapshots have
+accumulated, the corresponding row says `collecting history`.
 
 The terminal report shows only complete lookbacks, meaning the selected historical sample covers
 between 100 and 125 percent of the requested duration. Partial and still-collecting periods remain

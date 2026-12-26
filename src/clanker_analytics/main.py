@@ -174,7 +174,15 @@ def _home_trees() -> list[tuple[str, Path, str]]:
     ]
 
 
-SOURCE_TREES = _home_trees()
+SOURCE_TREES: list[tuple[str, Path, str]] | None = None
+
+
+def source_trees() -> list[tuple[str, Path, str]]:
+    """The harness source trees, found on first use rather than at module import."""
+    global SOURCE_TREES
+    if SOURCE_TREES is None:
+        SOURCE_TREES = _home_trees()
+    return SOURCE_TREES
 
 TOKEN_SCHEMA = """
     tool VARCHAR,
@@ -680,7 +688,7 @@ AGY_METADATA_FILES = ("conversation_metadata.json", "last_conversations.json")
 
 def _agy_metadata_paths() -> list[str]:
     homes = [Path(home) / ".gemini" / "antigravity-cli" for home in [HOME, *_WSL_HOMES]]
-    homes += [root.parent for tool, root, _ in SOURCE_TREES if tool == "Agy"]
+    homes += [root.parent for tool, root, _ in source_trees() if tool == "Agy"]
     paths = [home / "cache" / name for home in dict.fromkeys(homes) for name in AGY_METADATA_FILES]
     return [path.as_posix() for path in paths if path.exists()]
 
@@ -2084,7 +2092,7 @@ def _positions_after_full_read(files: dict[str, "SourceSnapshot"]) -> dict[str, 
 
 
 def _iter_source_trees() -> list[tuple[str, Path, str]]:
-    trees = list(SOURCE_TREES)
+    trees = list(source_trees())
     for wsl_home in _WSL_HOMES:
         trees.extend([
             ("Claude Code", Path(wsl_home) / ".claude" / "projects", "*.jsonl"),
@@ -3114,6 +3122,24 @@ def _get_version() -> str:
         return "dev"
 
 
+def _emit_pace_report(args: argparse.Namespace, report: dict) -> int:
+    from clanker_analytics.quota import print_report
+    if args.json:
+        print(json.dumps(report, indent=2))
+    elif report["buckets"]:
+        print_report(report, show_model_mix=args.model_mix)
+    elif report["sample_bucket_count"]:
+        print(
+            "No active complete pace lookbacks yet. "
+            "Keep the quota recorder running or use pace --all-buckets."
+        )
+        return 1
+    else:
+        print("No quota samples found. Run clanker-analytics record-quota first.")
+        return 1
+    return 0
+
+
 def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
     timer = timing or DebugTimer(False)
 
@@ -3127,6 +3153,17 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
 
     if args.command == "session-costs":
         return _session_costs(args.session, args.json, timer)
+
+    if args.command == "pace" and args.quota_only:
+        from clanker_analytics.quota import DEFAULT_LOOKBACKS, build_report, connect
+        lookbacks = args.periods or list(DEFAULT_LOOKBACKS)
+        with connect(Path(args.quota_db), read_only=True) as quota_db:
+            report = build_report(
+                quota_db, None, lookbacks, COST_PER_ROW,
+                include_inactive=args.all_buckets, pricing_basis="quota only",
+                since=args.since, quota_only=True, windows=args.window, read_only=True,
+            )
+        return _emit_pace_report(args, report)
 
     db = connect_duckdb()
     with timer.span("register macros"):
@@ -3145,28 +3182,15 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
     basis = f"{pricing_basis()}, {PRICE_BASES[args.prices]}"
 
     if args.command == "pace":
-        from clanker_analytics.quota import build_report, connect, print_report
-        from clanker_analytics.quota import DEFAULT_LOOKBACKS
+        from clanker_analytics.quota import DEFAULT_LOOKBACKS, build_report, connect
         lookbacks = args.periods or list(DEFAULT_LOOKBACKS)
         with connect(Path(args.quota_db)) as quota_db:
             report = build_report(
                 quota_db, db, lookbacks, COST_PER_ROW,
-                include_inactive=args.all_buckets, pricing_basis=basis,
+                include_inactive=args.all_buckets, pricing_basis=basis, since=args.since,
+                windows=args.window,
             )
-        if args.json:
-            print(json.dumps(report, indent=2))
-        elif report["buckets"]:
-            print_report(report, show_model_mix=args.model_mix)
-        elif report["sample_bucket_count"]:
-            print(
-                "No active complete pace lookbacks yet. "
-                "Keep the quota recorder running or use pace --all-buckets."
-            )
-            return 1
-        else:
-            print("No quota samples found. Run clanker-analytics record-quota first.")
-            return 1
-        return 0
+        return _emit_pace_report(args, report)
 
     if args.command == "model-rates":
         from clanker_analytics.model_rates import fit_window, print_breaks, print_fit, print_kinds
@@ -3378,6 +3402,17 @@ def main(argv: list[str] | None = None):
         except ValueError as error:
             raise argparse.ArgumentTypeError(str(error)) from error
 
+    def date_time(value: str) -> datetime:
+        try:
+            moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                "time must be a date or ISO date-time, such as 2026-12-25T11:15:00-05:00"
+            ) from None
+        if moment.tzinfo is None:
+            moment = moment.astimezone()
+        return moment.astimezone(timezone.utc)
+
     def plan_setting(value: str) -> tuple[str, tuple[str, float]]:
         key, separator, choice = value.partition("=")
         if not separator:
@@ -3456,6 +3491,13 @@ def main(argv: list[str] | None = None):
     pace.add_argument("--all-buckets", action="store_true",
                       help="Include quota buckets with no activity in the periods")
     pace.add_argument("--model-mix", action="store_true", help="Include the model mix")
+    pace.add_argument("--since", type=date_time, metavar="TIME",
+                      help="Add a pace lookback starting at this date or ISO date-time; "
+                           "a time without an offset is local time")
+    pace.add_argument("--window", action="append", metavar="PROVIDER:BUCKET",
+                      help="Only report a recorded window, such as antigravity:Gemini:1w")
+    pace.add_argument("--quota-only", action="store_true",
+                      help="Use recorded quota only, without scanning or loading token logs")
     command("value", "What each subscription's latest week is worth at API prices",
             quota_db, as_json, plans)
     command("quota-history", "Audit API-equivalent usage across every observed fixed quota "

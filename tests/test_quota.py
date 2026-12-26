@@ -1,6 +1,7 @@
 """Tests for quota snapshot recording and token pace comparison."""
 
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
@@ -358,6 +359,72 @@ class TestQuota(Case):
         assert bucket["window_pace"]["active_hours"] == approx(5 / 60)
         assert bucket["token_calibration"]["window_start"] == "2026-12-21T19:50:00Z"
         assert bucket["token_calibration"]["api_usd_per_quota_percentage_point"] == 2
+
+    def test_pace_since_uses_the_named_start_time(self):
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                _sample("2026-08-21T06:00:00Z", 70),
+                _sample("2026-08-21T09:00:00Z", 77),
+                _sample("2026-08-21T12:00:00Z", 80),
+            ])
+            token_db = duckdb.connect()
+            token_db.execute("""
+                CREATE TABLE tokens (
+                    tool VARCHAR, model VARCHAR, rate_mode VARCHAR,
+                    total_tokens BIGINT, cost_usd DOUBLE, timestamp VARCHAR
+                )
+            """)
+            report = build_report(
+                quota_db, token_db, [], "cost_usd",
+                since=datetime.fromisoformat("2026-08-21T09:00:00+00:00"),
+            )
+
+        [interval] = report["buckets"][0]["lookbacks"]
+        assert report["since"] == "2026-08-21T09:00:00Z"
+        assert interval["requested_seconds"] == 3 * 3600
+        assert interval["since_start"] is True
+        assert interval["quality"] == "full"
+        assert interval["from"] == "2026-08-21T09:00:00Z"
+        assert interval["from_used_pct"] == 77
+        assert interval["to_used_pct"] == 80
+        assert interval["quota_delta_pct"] == 3
+        assert interval["quota_delta_pp_per_hour"] == 1
+        assert interval["estimated_exhaustion_at"] is not None
+        assert interval["exhausts_before_reset"] is True
+
+    def test_quota_only_pace_needs_no_token_database(self):
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                _sample("2026-08-21T09:00:00Z", 77),
+                _sample("2026-08-21T12:00:00Z", 80),
+            ])
+            report = build_report(
+                quota_db, None, [], "cost_usd", quota_only=True,
+                since=datetime.fromisoformat("2026-08-21T09:00:00+00:00"),
+            )
+
+        interval = report["buckets"][0]["lookbacks"][0]
+        assert report["quota_only"] is True
+        assert interval["quota_delta_pp_per_hour"] == 1
+        assert interval["token_derived_pp_per_hour"] is None
+        assert interval["local_api_usd_per_hour"] is None
+
+    def test_pace_window_filter_reads_only_matching_buckets(self):
+        primary = _sample("2026-08-21T12:00:00Z", 80)
+        other = replace(
+            _sample("2026-08-21T12:00:00Z", 50), bucket_id="other",
+            source_sample_id="other-2026-08-21T12:00:00Z",
+        )
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [primary, other])
+            report = build_report(
+                quota_db, None, [], "cost_usd", quota_only=True,
+                include_inactive=True, windows=["openai:primary"],
+            )
+
+        assert report["windows"] == ["openai:primary"]
+        assert report["sample_bucket_count"] == 1
+        assert [bucket["bucket_id"] for bucket in report["buckets"]] == ["primary"]
 
     def test_pace_skips_a_login_that_was_switched_away_from(self):
         tmp_path = self.tmp_path
