@@ -1487,31 +1487,53 @@ class TestAOPSourceLoader(Case):
                       / "gemini" / "antigravity-cli" / "brain" / session / ".system_generated"
                       / "logs" / "transcript_full.jsonl")
         transcript.parent.mkdir(parents=True)
-        transcript.write_text(json.dumps({
+        line1 = json.dumps({
             "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
-            "created_at": "2026-08-14T12:00:00Z", "content": "abcdefgh"}) + "\n")
-        self.monkeypatch.setattr(main_mod, "SOURCES", {"agy": ("Agy", main_mod._agy_sql)})
+            "created_at": "2026-08-14T12:00:00Z", "content": "abcdefgh"}) + "\n"
+        transcript.write_text(line1)
+        archive = self.tmp_path / "aop-results"
+        _write_aop_result(archive / "run-1.json", provider="agy", session_id=session,
+                          state_root=self.tmp_path / "proj" / ".aop")
+        expected_project = (
+            "proj",
+            (self.tmp_path / "proj" / ".aop" / "worktrees" / "task-1").as_posix(),
+            "subagent",
+        )
+        cache_dir = self.tmp_path / "cache"
+        self.monkeypatch.setattr(main_mod, "CACHE_DIR", cache_dir)
+        self.monkeypatch.setattr(main_mod, "CACHE_FILE", cache_dir / "tokens.parquet")
+        self.monkeypatch.setattr(main_mod, "CACHE_META_FILE", cache_dir / "tokens-meta.json")
+        self.monkeypatch.setattr(main_mod, "SOURCE_TREES", [
+            ("Agy", transcript.parents[3], "*/.system_generated/logs/transcript_full.jsonl"),
+            (main_mod.AOP_RESULT_TOOL, archive, ""),
+        ])
+        self.monkeypatch.setattr(main_mod, "SOURCES", {
+            "agy": ("Agy", main_mod._agy_sql),
+            "aop": (main_mod.AOP_RESULT_TOOL, main_mod._aop_sql),
+        })
         self.monkeypatch.setattr(main_mod, "_agy_metadata_paths", lambda: [])
-        self.monkeypatch.setattr(main_mod, "CACHE_DIR", self.tmp_path / "cache")
+        self.monkeypatch.setattr(main_mod, "_WSL_HOMES", [])
+
         db = duckdb.connect()
         register_macros(db)
-        db.execute(f"CREATE TABLE tokens ({main_mod.TOKEN_SCHEMA})")
-        # The run's rows as an earlier update left them: attributed to the run's worktree,
-        # with the run's AOP rows already dropped.
-        db.execute("""
-            INSERT INTO tokens (tool, session, project, project_path, execution_type,
-                                total_tokens, source_kind, source_file)
-            VALUES ('Agy', ?, 'proj', '/code/proj/.aop/worktrees/task', 'subagent', 2,
-                    'native', ?)
-        """, [session, transcript.as_posix()])
-        status = transcript.stat()
-        main_mod._read_changed_files(
-            db, {transcript.as_posix(): main_mod.SourceSnapshot("Agy", status.st_mtime_ns,
-                                                                status.st_size)},
-            {}, main_mod.DebugTimer(False))
-
+        main_mod.load_tokens(db, refresh=False)
         assert db.sql("SELECT project, project_path, execution_type FROM tokens").fetchall() == [
-            ("proj", "/code/proj/.aop/worktrees/task", "subagent")]
+            expected_project]
+
+        # When the transcript is read again on a later update after the run's AOP rows
+        # were already dropped, it keeps the run's project attribution.
+        line2 = json.dumps({
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+            "created_at": "2026-08-14T12:01:00Z", "content": "ijklmnop"}) + "\n"
+        transcript.write_text(line1 + line2)
+        st = transcript.stat()
+        os.utime(transcript, ns=(st.st_atime_ns + 1_000_000, st.st_mtime_ns + 1_000_000))
+        db2 = duckdb.connect()
+        register_macros(db2)
+        main_mod.load_tokens(db2, refresh=False)
+        assert db2.sql("SELECT DISTINCT project, project_path, execution_type FROM tokens").fetchall() == [
+            expected_project]
+        assert db2.sql("SELECT count(*) FROM tokens").fetchall()[0][0] == 2
 
     def test_finds_claude_and_antigravity_homes_in_the_state_roots_aop_lists(self):
         results = self.tmp_path / "state" / "aop" / "results"
@@ -2507,17 +2529,26 @@ class TestAppendOnlyLogs(Case):
         assert len(self.load(refresh=True)[0]) == 2
 
     def test_a_manifest_older_than_its_parquet_rebuilds_instead_of_counting_twice(self):
+        # Legacy migration: a legacy tokens-meta.json older than its tokens.parquet triggers
+        # a clean rebuild instead of reading on from stale positions and double counting.
         self.codex.write_text(
             _codex_line("2026-10-08T10:00:00Z", "session_meta",
                         {"id": "019fd3f1-91fd-7902-8893-028d79084e33", "cwd": "/code/beta"})
             + _codex_line("2026-10-08T10:00:01Z", "turn_context", {"model": "gpt-5.5"})
             + _codex_tokens("2026-10-08T10:00:20Z", 100, 100))
-        self.load()
+        db = duckdb.connect()
+        register_macros(db)
+        files, _, _ = main_mod.scan_source_files()
+        main_mod._rebuild_tokens(db, files, main_mod.DebugTimer(False))
+        main_mod._write_cache(db, files, {}, main_mod.DebugTimer(False), "legacy")
         old_manifest = main_mod.CACHE_META_FILE.read_bytes()
+        # Simulate a second parquet write that stopped before updating tokens-meta.json.
         self.append(self.codex, _codex_tokens("2026-10-08T10:01:20Z", 250, 150))
-        assert len(self.load()[0]) == 2
-        # A run stopped after writing the parquet but before its manifest: the parquet holds
-        # the second request, and the manifest's position predates it.
+        files2, _, _ = main_mod.scan_source_files()
+        db2 = duckdb.connect()
+        register_macros(db2)
+        main_mod._rebuild_tokens(db2, files2, main_mod.DebugTimer(False))
+        main_mod._write_cache(db2, files2, {}, main_mod.DebugTimer(False), "legacy")
         main_mod.CACHE_META_FILE.write_bytes(old_manifest)
         self.append(self.codex, _codex_tokens("2026-10-08T10:02:20Z", 400, 150))
         rows, timer = self.load()
@@ -2937,6 +2968,97 @@ class TestDebugHooks(Case):
         assert load() == expected
         assert load(refresh=True) == expected
 
+    def test_legacy_parquet_cache_migrates_preserving_vanished_rows_and_compacts(self):
+        tmp_path = self.tmp_path
+        monkeypatch = self.monkeypatch
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+        file_a = src_dir / "a.jsonl"
+        file_b = src_dir / "b.jsonl"
+
+        def write_row(path, project, total):
+            path.write_text(json.dumps({
+                "project": project, "session": project, "date": "2026-03-15", "model": "m",
+                "input_tokens": 1, "output_tokens": total - 1, "cache_write_tokens": 0,
+                "cache_read_tokens": 0, "total_tokens": total,
+            }) + "\n")
+
+        def build_sql(source_expr):
+            return f"""
+                SELECT
+                    'TestTool' as tool, project, session, date, model,
+                    input_tokens::INT as input_tokens, output_tokens::INT as output_tokens,
+                    cache_write_tokens::INT as cache_write_tokens,
+                    cache_read_tokens::INT as cache_read_tokens,
+                    total_tokens::BIGINT as total_tokens,
+                    'interactive' as execution_type, project as project_path,
+                    'exact' as token_count_type, 1 as turn_count,
+                    NULL::BIGINT as retained_tokens, 'native' as source_kind,
+                    NULL::DOUBLE as cost_usd, replace(filename, '\\\\', '/') as source_file,
+                    NULL::VARCHAR as timestamp
+                FROM read_json({source_expr},
+                    format='newline_delimited', filename=true, union_by_name=true)
+            """
+
+        cache_dir = tmp_path / "cache"
+        monkeypatch.setattr(main_mod, "CACHE_DIR", cache_dir)
+        monkeypatch.setattr(main_mod, "CACHE_FILE", cache_dir / "tokens.parquet")
+        monkeypatch.setattr(main_mod, "CACHE_META_FILE", cache_dir / "tokens-meta.json")
+        monkeypatch.setattr(main_mod, "SOURCE_TREES", [("TestTool", src_dir, "*.jsonl")])
+        monkeypatch.setattr(main_mod, "SOURCES", {"test": ("TestTool", build_sql)})
+        monkeypatch.setattr(main_mod, "_WSL_HOMES", [])
+        monkeypatch.setattr(main_mod.token_cache, "COMPACT_MAX_DELTAS", 2)
+
+        write_row(file_a, "alpha", 3)
+        write_row(file_b, "beta", 9)
+
+        # Build a legacy tokens.parquet + tokens-meta.json cache first.
+        legacy_db = duckdb.connect()
+        register_macros(legacy_db)
+        files, _, _ = main_mod.scan_source_files()
+        main_mod._rebuild_tokens(legacy_db, files, main_mod.DebugTimer(False))
+        main_mod._write_cache(legacy_db, files, {}, main_mod.DebugTimer(False), "legacy")
+        assert main_mod.CACHE_FILE.exists() and main_mod.CACHE_META_FILE.exists()
+
+        # Delete file_b before migrating: migration must keep its rows and leave legacy files untouched.
+        file_b.unlink()
+        db = duckdb.connect()
+        register_macros(db)
+        main_mod.load_tokens(db, refresh=False)
+        assert db.sql("SELECT project, total_tokens FROM tokens ORDER BY project").fetchall() == [
+            ("alpha", 3), ("beta", 9)
+        ]
+        assert main_mod.CACHE_FILE.exists() and main_mod.CACHE_META_FILE.exists()
+        assert (cache_dir / "cache.sqlite3").exists()
+
+        # Leave an orphan delta parquet file in segments/ (simulating an interrupted write):
+        # it must not be read or cause double counting, and compaction removes it.
+        seg_dir = cache_dir / "segments"
+        orphan = seg_dir / "delta-999999.parquet"
+        first_seg = next(seg_dir.glob("*.parquet"))
+        orphan.write_bytes(first_seg.read_bytes())
+
+        for total in (10, 20):
+            write_row(file_a, "alpha", total)
+            st = file_a.stat()
+            os.utime(file_a, ns=(st.st_atime_ns + total * 1_000_000, st.st_mtime_ns + total * 1_000_000))
+            db_next = duckdb.connect()
+            register_macros(db_next)
+            main_mod.load_tokens(db_next, refresh=False)
+            assert db_next.sql("SELECT project, total_tokens FROM tokens ORDER BY project").fetchall() == [
+                ("alpha", total), ("beta", 9)
+            ]
+
+        # After 2 deltas, compaction ran and cleaned up the orphan segment file.
+        assert not orphan.exists()
+        assert len(list(seg_dir.glob("*.parquet"))) == 1
+        db_refresh = duckdb.connect()
+        register_macros(db_refresh)
+        main_mod.load_tokens(db_refresh, refresh=True)
+        assert db_refresh.sql("SELECT project, total_tokens FROM tokens ORDER BY project").fetchall() == [
+            ("alpha", 20), ("beta", 9)
+        ]
+
     def test_files_deleted_after_the_scan_are_skipped(self):
         tmp_path = self.tmp_path
         monkeypatch = self.monkeypatch
@@ -3334,8 +3456,8 @@ class TestDebugHooks(Case):
             main_mod.load_tokens(db3, refresh=refresh)
             assert db3.sql("SELECT count(*), sum(total_tokens) FROM tokens").fetchall()[0] == (2, 330)
         assert any(sample.label == "append changed files" for sample in timer.samples)
-        metadata = json.loads((cache_dir / "tokens-meta.json").read_text())
-        assert set(metadata["files"]) == {first.as_posix(), second.as_posix()}
+        meta = main_mod._load_cache_meta()
+        assert meta is not None and set(meta[1]) == {first.as_posix(), second.as_posix()}
 
     def test_debug_timing_flag_prints_summary(self):
         capsys = self.capsys
@@ -3397,6 +3519,20 @@ class TestDebugHooks(Case):
         assert captured["args"].since.isoformat() == "2026-12-25T16:15:00+00:00"
         assert captured["args"].window == ["antigravity:Gemini:1w", "antigravity:Gemini:5h"]
         assert captured["args"].quota_only is True
+
+    def test_pace_command_accepts_session_mix(self):
+        captured = {}
+
+        def fake_run(args, timer):
+            captured["args"] = args
+            return 0
+
+        with mock.patch("clanker_analytics.main._run", side_effect=fake_run):
+            result = main_mod.main(["pace", "--session-mix"])
+
+        assert result == 0
+        assert captured["args"].command == "pace"
+        assert captured["args"].session_mix is True
 
     def test_commands_take_only_their_own_options(self):
         capsys = self.capsys

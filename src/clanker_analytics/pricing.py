@@ -169,13 +169,13 @@ def _price_rows(rows: list[tuple], today: datetime) -> Iterator[tuple]:
 PRICE_BATCH = 100_000
 
 
-def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
+def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool, table: str = "tokens") -> None:
     """Price unpriced rows, or every row, at the rates in effect when each request ran
     (api_cost_usd) and at today's price list (current_api_cost_usd).
 
     AOP runs whose model model-prices cannot price keep the cost AOP recorded.
     """
-    columns = {row[0] for row in db.sql("DESCRIBE tokens").fetchall()}
+    columns = {row[0] for row in db.execute(f"DESCRIBE {table}").fetchall()}
     for column, kind in (("api_cost_usd", "DOUBLE"), ("current_api_cost_usd", "DOUBLE"),
                          ("pricing", "VARCHAR"), ("estimated_from", "VARCHAR"),
                          ("cache_write_1h_tokens", "INT"),
@@ -183,12 +183,12 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
                          *((f"api_{part}_usd", "DOUBLE")
                            for part in (*COST_PARTS, *PROMPT_BOUNDS))):
         if column not in columns:
-            db.execute(f"ALTER TABLE tokens ADD COLUMN {column} {kind}")
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     selected = "true" if all_rows else "pricing IS NULL"
     db.execute(f"""
         SELECT rowid, tool, model, timestamp::VARCHAR, date::VARCHAR, input_tokens,
                output_tokens, cache_write_tokens, cache_read_tokens, cache_write_1h_tokens
-        FROM tokens WHERE {selected}
+        FROM {table} WHERE {selected}
     """)
     # Pricing in Python and loading the results as CSV is far faster than a per-row
     # DuckDB Python function. Rows are fetched in batches, since all of them as Python
@@ -205,7 +205,7 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
         if not priced:
             return
         db.execute(f"""
-            UPDATE tokens SET api_cost_usd = prices.historical,
+            UPDATE {table} SET api_cost_usd = prices.historical,
                               current_api_cost_usd = prices.current,
                               estimated_from = prices.estimated_from,
                               {", ".join(f"api_{part}_usd = prices.{part}"
@@ -215,7 +215,7 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
                 'id': 'BIGINT', 'historical': 'DOUBLE', 'current': 'DOUBLE',
                 'estimated_from': 'VARCHAR',
                 {", ".join(f"'{part}': 'DOUBLE'" for part in (*COST_PARTS, *PROMPT_BOUNDS))}}}) prices
-            WHERE tokens.rowid = prices.id
+            WHERE {table}.rowid = prices.id
         """)
     # An AOP run's recorded cost prices each of its model calls at that call's own model,
     # which a result's total usage under one model cannot reproduce, so it is the run's
@@ -227,13 +227,13 @@ def price_tokens(db: duckdb.DuckDBPyConnection, all_rows: bool) -> None:
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE aop_run_scale AS
         SELECT source_file, sum(cost_usd) / nullif(sum(api_cost_usd), 0) AS run_scale
-        FROM tokens WHERE {recorded} AND {selected}
+        FROM {table} WHERE {recorded} AND {selected}
         GROUP BY source_file
     """)
-    scale = ("(SELECT run_scale FROM aop_run_scale s "
-             "WHERE s.source_file IS NOT DISTINCT FROM tokens.source_file)")
+    scale = (f"(SELECT run_scale FROM aop_run_scale s "
+             f"WHERE s.source_file IS NOT DISTINCT FROM {table}.source_file)")
     db.execute(f"""
-        UPDATE tokens SET
+        UPDATE {table} SET
             pricing = CASE
                 WHEN {recorded} THEN 'aop'
                 WHEN api_cost_usd IS NOT NULL AND model_assumed THEN 'assumed model'

@@ -3,6 +3,7 @@
 
 import argparse
 import cProfile
+import fnmatch
 import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from typing import Iterable
 
 import duckdb
 
+from clanker_analytics import cache as token_cache
 from clanker_analytics.rows import insert_rows
 from clanker_analytics.pricing import (
     COST_PARTS, PROMPT_BOUNDS, cache_pricing_key, configured_plans, normalize_plan, plan_choice, plan_price, price_tokens,
@@ -123,15 +125,56 @@ def _claude_config_dirs() -> list[Path]:
     return list(homes.values())[1:]
 
 
+def _aop_provider_state_homes() -> tuple[list[Path], list[Path]]:
+    """Find Claude and Antigravity homes under every AOP state root's provider-state/ in
+    one pass using os.scandir instead of repeated globbing."""
+    try:
+        roots = (AOP_RESULTS.parent / "state-roots").read_text().splitlines()
+    except OSError:
+        return [], []
+    claude_homes: list[Path] = []
+    agy_homes: list[Path] = []
+    for root in dict.fromkeys(roots):
+        if not root:
+            continue
+        ps_dir = os.path.join(root, "provider-state")
+        try:
+            with os.scandir(ps_dir) as entries:
+                names = sorted(e.name for e in entries if e.is_dir(follow_symlinks=True))
+        except OSError:
+            continue
+        for name in names:
+            base = os.path.join(ps_dir, name)
+            claude_home = os.path.join(base, "claude", "home", ".claude")
+            if os.path.isdir(claude_home):
+                claude_homes.append(Path(claude_home))
+            agy_dir = os.path.join(base, "agy")
+            try:
+                with os.scandir(agy_dir) as subs:
+                    sub_names = sorted(s.name for s in subs if s.is_dir(follow_symlinks=True))
+            except OSError:
+                continue
+            for sub in sub_names:
+                agy_home = os.path.join(agy_dir, sub, "antigravity-cli")
+                if os.path.isdir(agy_home):
+                    agy_homes.append(Path(agy_home))
+    return claude_homes, agy_homes
+
+
 def _aop_run_homes(pattern: str) -> list[Path]:
     """The harness homes AOP gives runs inside their state roots, matching pattern under
     <root>/provider-state/<name>/. AOP lists every state root it has used in state-roots,
     beside its results archive."""
+    if pattern == "claude/home/.claude":
+        return _aop_provider_state_homes()[0]
+    if pattern == "agy/*/antigravity-cli":
+        return _aop_provider_state_homes()[1]
     try:
         roots = (AOP_RESULTS.parent / "state-roots").read_text().splitlines()
     except OSError:
         return []
     return [home for root in dict.fromkeys(roots) if root
+            and os.path.isdir(os.path.join(root, "provider-state"))
             for home in sorted(Path(root).glob(f"provider-state/*/{pattern}"))]
 
 
@@ -140,13 +183,14 @@ def _home_trees() -> list[tuple[str, Path, str]]:
     variables each harness resolves its home with."""
     codex = Path(os.environ.get("CODEX_HOME") or Path(HOME) / ".codex").expanduser()
     data = Path(os.environ.get("XDG_DATA_HOME") or Path(HOME) / ".local" / "share").expanduser()
+    aop_claude_homes, aop_agy_homes = _aop_provider_state_homes()
     return [
         ("Claude Code", Path(HOME) / ".claude" / "projects", "*.jsonl"),
         *(("Claude Code", home / "projects", "*.jsonl") for home in _claude_config_dirs()),
         # Each AOP run's own Claude Code home, whose transcript times each response, where
         # the run's result records its usage once, when the run ends.
         *(("Claude Code", home / "projects", "*.jsonl")
-          for home in _aop_run_homes("claude/home/.claude")),
+          for home in aop_claude_homes),
         ("Codex", codex / "sessions", "*.jsonl"),
         # Codex compresses cold rollouts in the background to Zstandard, keeping the name.
         ("Codex", codex / "sessions", "*.jsonl.zst"),
@@ -163,7 +207,7 @@ def _home_trees() -> list[tuple[str, Path, str]]:
          "conversation_metadata.json"),
         # Likewise each AOP run's own Antigravity home.
         *(("Agy", home / "brain", "*/.system_generated/logs/transcript_full.jsonl")
-          for home in _aop_run_homes("agy/*/antigravity-cli")),
+          for home in aop_agy_homes),
         (AOP_RESULT_TOOL, AOP_RESULTS, ""),
         (ZCODE_TOOL, Path(HOME) / ".zcode" / "cli" / "db", "db.sqlite"),
         # A session's log and each subagent's, under sessions/YYYY/MM/DD/<session>/.
@@ -882,13 +926,15 @@ metadata AS (
 """
 
 
-def _agy_session_workspaces(db: duckdb.DuckDBPyConnection) -> dict[str, str | None]:
+def _agy_session_workspaces(
+    db: duckdb.DuckDBPyConnection | None = None,
+    cache_conn: sqlite3.Connection | None = None,
+    *,
+    write: bool = True,
+) -> dict[str, str | None]:
     """Each session Antigravity's metadata lists, with the workspace the reader takes from it."""
     paths = _agy_metadata_paths()
-    if not paths:
-        return {}
-    ctes = _agy_metadata_cte(_sql_file_list(paths)).strip().removesuffix(",")
-    return dict(db.execute(f"WITH {ctes} SELECT session, workspace_path FROM metadata").fetchall())
+    return token_cache.refresh_agy_workspaces(cache_conn, paths, write=write)
 
 
 # Where Antigravity logs have recorded each count of a model call's usage, in order of
@@ -925,8 +971,12 @@ def _agy_exact_usage_sql() -> tuple[str, str]:
     return values, "\n".join(columns)
 
 
+AGY_METADATA_TABLE = "agy_session_metadata"
+
+
 def _agy_sql(source_expr: str, metadata_expr: str | None = None,
-             models_table: str | None = None, usage_table: str | None = None) -> str:
+             models_table: str | None = None, usage_table: str | None = None,
+             metadata_table: str | None = None) -> str:
     """Load top-level Antigravity sessions with each model call's usage.
 
     models_table maps sessions to models when transcripts do not name them. usage_table
@@ -935,12 +985,15 @@ def _agy_sql(source_expr: str, metadata_expr: str | None = None,
     is estimated from its transcript, charging each response the whole transcript so far
     as uncached input.
     """
-    if metadata_expr is None:
-        metadata_paths = _agy_metadata_paths()
-        metadata_expr = _sql_file_list(metadata_paths) if metadata_paths else None
-
-    session_filter = "m.session IS NOT NULL" if metadata_expr else "true"
-    metadata_cte = _agy_metadata_cte(metadata_expr)
+    if metadata_table is not None:
+        session_filter = "m.session IS NOT NULL"
+        metadata_cte = f"metadata AS (SELECT session, workspace_path FROM {metadata_table}),\n"
+    else:
+        if metadata_expr is None:
+            metadata_paths = _agy_metadata_paths()
+            metadata_expr = _sql_file_list(metadata_paths) if metadata_paths else None
+        session_filter = "m.session IS NOT NULL" if metadata_expr else "true"
+        metadata_cte = _agy_metadata_cte(metadata_expr)
     models_cte = (
         f"conversation_models AS (SELECT session, model FROM {models_table}),"
         if models_table else
@@ -2117,74 +2170,298 @@ def _aop_results(archive: Path) -> dict[str, os.stat_result]:
     archive's top level holds one record per run; replaced originals sit in a
     subdirectory and are not read."""
     results: dict[str, os.stat_result] = {}
+    root_posix = archive.as_posix().rstrip("/")
     try:
         entries = os.scandir(archive)
     except OSError:
         return results
     with entries:
         for entry in entries:
-            if not entry.name.endswith(".json"):
+            name = entry.name
+            if not name.endswith(".json"):
                 continue
             try:
                 status = entry.stat()
             except OSError:
                 continue
             if stat.S_ISREG(status.st_mode):
-                results[Path(entry.path).as_posix()] = status
+                results[f"{root_posix}/{name}"] = status
     return results
 
 
-def scan_source_files() -> tuple[dict[str, SourceSnapshot], int, float]:
+def _stat_with_wal(path: str, base_stat: os.stat_result) -> tuple[int, int]:
+    mtime_ns = base_stat.st_mtime_ns
+    size = base_stat.st_size
+    try:
+        wal_st = os.stat(path + "-wal")
+        if wal_st.st_mtime_ns > mtime_ns:
+            mtime_ns = wal_st.st_mtime_ns
+        size += wal_st.st_size
+    except OSError:
+        pass
+    return mtime_ns, size
+
+
+def _scan_agy_brain(root: Path, files: dict[str, SourceSnapshot]) -> None:
+    """Scan an Antigravity brain/ tree directly without recursing into step directories."""
+    root_posix = root.as_posix().rstrip("/")
+    conv_dir = (root.parent / "conversations").as_posix().rstrip("/")
+    try:
+        entries = os.scandir(root)
+    except OSError:
+        return
+    with entries:
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=True):
+                continue
+            session = entry.name
+            if session == ".aop":
+                continue
+            transcript_fs = os.path.join(entry.path, ".system_generated", "logs", "transcript_full.jsonl")
+            try:
+                st = os.stat(transcript_fs)
+            except OSError:
+                continue
+            mtime_ns = st.st_mtime_ns
+            size = st.st_size
+            db_path = f"{conv_dir}/{session}.db"
+            for extra in (db_path, db_path + "-wal"):
+                try:
+                    est = os.stat(extra)
+                except OSError:
+                    continue
+                if est.st_mtime_ns > mtime_ns:
+                    mtime_ns = est.st_mtime_ns
+                size += est.st_size
+            posix = f"{root_posix}/{session}/.system_generated/logs/transcript_full.jsonl"
+            files[posix] = SourceSnapshot(tool="Agy", mtime_ns=mtime_ns, size=size)
+
+
+def _scan_gemini_tree(root: Path, suffixes: tuple[str, ...], files: dict[str, SourceSnapshot]) -> None:
+    """Scan a Gemini CLI tmp/ tree for chats/*.json and chats/*.jsonl in one pass."""
+    root_posix = root.as_posix().rstrip("/")
+
+    def scan_chats_dir(chats_fs: str, chats_posix: str) -> None:
+        try:
+            with os.scandir(chats_fs) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith(suffixes):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(st.st_mode):
+                        files[f"{chats_posix}/{name}"] = SourceSnapshot(
+                            tool="Gemini", mtime_ns=st.st_mtime_ns, size=st.st_size
+                        )
+        except OSError:
+            pass
+
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                name = entry.name
+                if name == ".aop" or not entry.is_dir(follow_symlinks=True):
+                    continue
+                if name == "chats":
+                    scan_chats_dir(entry.path, f"{root_posix}/chats")
+                else:
+                    chats_fs = os.path.join(entry.path, "chats")
+                    if os.path.isdir(chats_fs):
+                        scan_chats_dir(chats_fs, f"{root_posix}/{name}/chats")
+    except OSError:
+        pass
+
+
+def _scan_claude_tree(root: Path, files: dict[str, SourceSnapshot]) -> None:
+    """Scan a Claude Code projects/ tree using os.scandir, skipping .aop and tool-results."""
+    root_posix = root.as_posix().rstrip("/")
+
+    def walk(dir_fs: str, dir_posix: str, in_subagents: bool) -> None:
+        try:
+            with os.scandir(dir_fs) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if name == ".aop" or name == "tool-results":
+                            continue
+                        walk(entry.path, f"{dir_posix}/{name}", in_subagents or name == "subagents")
+                    elif name.endswith(".jsonl"):
+                        if in_subagents and not name.startswith("agent-"):
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            files[f"{dir_posix}/{name}"] = SourceSnapshot(
+                                tool="Claude Code", mtime_ns=st.st_mtime_ns, size=st.st_size
+                            )
+        except OSError:
+            pass
+
+    walk(os.fspath(root), root_posix, False)
+
+
+def _scan_codex_tree(root: Path, suffixes: tuple[str, ...], files: dict[str, SourceSnapshot]) -> None:
+    """Scan a Codex sessions/ or archived_sessions/ tree in a single os.scandir pass."""
+    root_posix = root.as_posix().rstrip("/")
+
+    def walk(dir_fs: str, dir_posix: str) -> None:
+        try:
+            with os.scandir(dir_fs) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if name == ".aop":
+                            continue
+                        walk(entry.path, f"{dir_posix}/{name}")
+                    elif name.endswith(suffixes):
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if stat.S_ISREG(st.st_mode):
+                            files[f"{dir_posix}/{name}"] = SourceSnapshot(
+                                tool="Codex", mtime_ns=st.st_mtime_ns, size=st.st_size
+                            )
+        except OSError:
+            pass
+
+    walk(os.fspath(root), root_posix)
+
+
+def _scan_generic_tree(tool: str, root: Path, pattern: str, files: dict[str, SourceSnapshot]) -> None:
+    """Scan any other source tree with os.scandir (or Path.rglob for multi-segment patterns)."""
+    root_posix = root.as_posix().rstrip("/")
+    if "/" in pattern:
+        for path in root.rglob(pattern):
+            rel_parts = path.relative_to(root).parts
+            if ".aop" in rel_parts:
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            mtime_ns, size = (
+                _stat_with_wal(os.fspath(path), st)
+                if tool in (ZCODE_TOOL, OPENCODE_TOOL)
+                else (st.st_mtime_ns, st.st_size)
+            )
+            files[path.as_posix()] = SourceSnapshot(tool=tool, mtime_ns=mtime_ns, size=size)
+        return
+
+    is_exact = not any(ch in pattern for ch in "*?[")
+    suffix = pattern[1:] if pattern.startswith("*") and not any(ch in pattern[1:] for ch in "*?[") else None
+    has_wal = tool in (ZCODE_TOOL, OPENCODE_TOOL)
+
+    def walk(dir_fs: str, dir_posix: str) -> None:
+        try:
+            with os.scandir(dir_fs) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if name == ".aop":
+                            continue
+                        walk(entry.path, f"{dir_posix}/{name}")
+                        continue
+                    if is_exact:
+                        if name != pattern:
+                            continue
+                    elif suffix is not None:
+                        if not name.endswith(suffix):
+                            continue
+                    elif not fnmatch.fnmatchcase(name, pattern):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    mtime_ns, size = _stat_with_wal(entry.path, st) if has_wal else (st.st_mtime_ns, st.st_size)
+                    files[f"{dir_posix}/{name}"] = SourceSnapshot(tool=tool, mtime_ns=mtime_ns, size=size)
+        except OSError:
+            pass
+
+    walk(os.fspath(root), root_posix)
+
+
+def _scan_non_aop_trees(
+    trees: list[tuple[str, Path, str]],
+) -> tuple[dict[str, SourceSnapshot], int]:
+    """Scan every non-AOP source tree, merging duplicate root walks (Codex, Gemini)."""
     files: dict[str, SourceSnapshot] = {}
     dir_count = 0
-    started = time.perf_counter()
-    for tool, root, pattern in _iter_source_trees():
+    codex_roots: dict[Path, list[str]] = {}
+    gemini_roots: dict[Path, list[str]] = {}
+    other_trees: list[tuple[str, Path, str]] = []
+
+    for tool, root, pattern in trees:
+        if tool == AOP_RESULT_TOOL:
+            continue
+        if tool == "Codex" and pattern in ("*.jsonl", "*.jsonl.zst"):
+            codex_roots.setdefault(root, []).append(pattern[1:])
+        elif tool == "Gemini" and pattern in ("chats/*.json", "chats/*.jsonl"):
+            gemini_roots.setdefault(root, []).append(pattern.split("*", 1)[1])
+        else:
+            other_trees.append((tool, root, pattern))
+
+    for root, suffixes in codex_roots.items():
+        if not root.exists():
+            continue
+        dir_count += len(suffixes)
+        _scan_codex_tree(root, tuple(dict.fromkeys(suffixes)), files)
+
+    for root, suffixes in gemini_roots.items():
+        if not root.exists():
+            continue
+        dir_count += len(suffixes)
+        _scan_gemini_tree(root, tuple(dict.fromkeys(suffixes)), files)
+
+    for tool, root, pattern in other_trees:
         try:
-            if tool == AOP_RESULT_TOOL:
-                results = _aop_results(root)
-                dir_count += 1
-                for path, status in results.items():
-                    files[path] = SourceSnapshot(
-                        tool=tool, mtime_ns=status.st_mtime_ns, size=status.st_size)
-                continue
             if not root.exists():
                 continue
             dir_count += 1
-            for path in root.rglob(pattern):
-                # AOP keeps run logs in .aop/runs, which can sit inside a tool's own tree
-                # (Claude memory folders); they are not that tool's transcripts.
-                if ".aop" in path.relative_to(root).parts:
-                    continue
-                # Claude Code keeps workflow journals beside subagent transcripts, which
-                # are always agent-<id>.jsonl.
-                if (tool == "Claude Code" and "subagents" in path.relative_to(root).parts
-                        and not path.name.startswith("agent-")):
-                    continue
-                stats = [path.stat()]
-                if tool in (ZCODE_TOOL, OPENCODE_TOOL):
-                    # SQLite commits land in the write-ahead log before checkpointing.
-                    wal = path.with_name(path.name + "-wal")
-                    if wal.exists():
-                        stats.append(wal.stat())
-                if tool == "Agy":
-                    # A session's model and exact usage come from its conversation
-                    # database, so a change there changes the transcript's rows.
-                    database = path.parents[4] / "conversations" / f"{path.parents[2].name}.db"
-                    stats += [extra.stat() for extra in
-                              (database, database.with_name(database.name + "-wal"))
-                              if extra.exists()]
-                files[path.as_posix()] = SourceSnapshot(
-                    tool=tool,
-                    mtime_ns=max(stat.st_mtime_ns for stat in stats),
-                    size=sum(stat.st_size for stat in stats),
-                )
+            if tool == "Agy" and pattern == "*/.system_generated/logs/transcript_full.jsonl":
+                _scan_agy_brain(root, files)
+            elif tool == "Claude Code" and pattern == "*.jsonl":
+                _scan_claude_tree(root, files)
+            else:
+                _scan_generic_tree(tool, root, pattern, files)
         except OSError:
             continue
+
     # Codex writes a plain log again when a compressed session resumes; the plain one is
     # read and the compressed one left, so the session counts once.
     for path in [path for path in files if path.endswith(".jsonl.zst") and path[:-4] in files]:
         del files[path]
+    return files, dir_count
+
+
+def scan_source_files() -> tuple[dict[str, SourceSnapshot], int, float]:
+    started = time.perf_counter()
+    trees = _iter_source_trees()
+    files, dir_count = _scan_non_aop_trees(trees)
+    for tool, root, _ in trees:
+        if tool != AOP_RESULT_TOOL:
+            continue
+        try:
+            results = _aop_results(root)
+            dir_count += 1
+            for path, status in results.items():
+                files[path] = SourceSnapshot(
+                    tool=tool, mtime_ns=status.st_mtime_ns, size=status.st_size
+                )
+        except OSError:
+            continue
     return files, dir_count, time.perf_counter() - started
+
+
+_DEFAULT_SCAN_SOURCE_FILES = scan_source_files
 
 
 def sources_mtime() -> tuple[float, int, int, float]:
@@ -2194,11 +2471,9 @@ def sources_mtime() -> tuple[float, int, int, float]:
     return newest, len(files), dir_count, elapsed
 
 
-def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str, dict[str, ReadPosition],
-                                set[str] | None, dict[str, str | None] | None] | None:
-    """The cache's version, known files, pricing basis, read positions, the known files the
-    scan before it did not find, and the Antigravity session workspaces its rows used, or
-    None when the cache did not record them."""
+def _load_legacy_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str, dict[str, ReadPosition],
+                                       set[str] | None, dict[str, str | None] | None] | None:
+    """Read legacy tokens-meta.json when migrating from a parquet-only cache."""
     if not CACHE_META_FILE.exists():
         return None
     try:
@@ -2235,6 +2510,61 @@ def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str, dict[str, R
         return None
     return (version, files, str(data.get("pricing_basis", "")), positions, missing,
             workspaces)
+
+
+def _load_cache_meta() -> tuple[int, dict[str, SourceSnapshot], str, dict[str, ReadPosition],
+                                set[str] | None, dict[str, str | None] | None] | None:
+    """The cache's version, known files, pricing basis, read positions, the known files the
+    scan before it did not find, and the Antigravity session workspaces its rows used, or
+    None when the cache did not record them."""
+    db_path = token_cache.cache_db_path(CACHE_DIR)
+    if db_path.exists():
+        try:
+            conn = token_cache.open_cache_db(CACHE_DIR, read_only=True)
+            try:
+                meta = token_cache.get_meta(conn)
+                if "schema_version" not in meta:
+                    return None
+                version = int(meta["schema_version"])
+                files: dict[str, SourceSnapshot] = {}
+                missing: set[str] = set()
+                for path, tool, mtime_ns, size, is_missing in conn.execute(
+                    "SELECT path, tool, mtime_ns, size, missing FROM source_files"
+                ):
+                    p = str(path)
+                    files[p] = SourceSnapshot(str(tool), int(mtime_ns), int(size))
+                    if is_missing:
+                        missing.add(p)
+                for directory, name, mtime_ns, size, is_missing in conn.execute(
+                    "SELECT dir, name, mtime_ns, size, missing FROM aop_files"
+                ):
+                    p = f"{str(directory).rstrip('/')}/{name}"
+                    files[p] = SourceSnapshot(AOP_RESULT_TOOL, int(mtime_ns), int(size))
+                    if is_missing:
+                        missing.add(p)
+                positions = {
+                    str(path): ReadPosition(
+                        int(offset),
+                        str(checkpoint),
+                        tuple(tuple(map(int, span)) for span in json.loads(context_json)),
+                    )
+                    for path, offset, checkpoint, context_json in conn.execute(
+                        "SELECT path, offset, checkpoint, context_json FROM read_positions"
+                    )
+                }
+                workspaces = {
+                    str(session): None if workspace is None else str(workspace)
+                    for session, workspace in conn.execute(
+                        "SELECT session, workspace_path FROM agy_workspaces"
+                    )
+                }
+                return (version, files, str(meta.get("pricing_basis", "")), positions, missing,
+                        workspaces)
+            finally:
+                conn.close()
+        except (sqlite3.Error, ValueError, KeyError):
+            return None
+    return _load_legacy_cache_meta()
 
 
 def _cache_file_stamp() -> dict[str, int] | None:
@@ -2329,15 +2659,19 @@ def _skipping_deleted(read, grouped: dict[str, list[str]]):
 
 
 def _insert_source_files(db: duckdb.DuckDBPyConnection,
-                         files: dict[str, SourceSnapshot]) -> None:
+                         files: dict[str, SourceSnapshot],
+                         target_table: str = "tokens",
+                         agy_workspaces: dict[str, str | None] | None = None,
+                         has_agy_metadata: bool | None = None) -> None:
     def insert(grouped: dict[str, list[str]]) -> None:
         # One statement per source, so only one source's parse is in memory at a time.
-        for part in _build_source_sql(db, grouped):
-            db.execute(f"INSERT INTO tokens BY NAME SELECT * FROM ({part})")
+        for part in _build_source_sql(db, grouped, agy_workspaces=agy_workspaces,
+                                      has_agy_metadata=has_agy_metadata):
+            db.execute(f"INSERT INTO {target_table} BY NAME SELECT * FROM ({part})")
 
     # Each thread scanning logs holds read buffers that cannot spill to disk, so a full
     # build on many cores ran out of memory; parsing gains little from more threads.
-    threads = db.execute("SELECT current_setting('threads')").fetchone()[0]
+    threads = db.execute("SELECT current_setting('threads')").fetchall()[0][0]
     db.execute(f"SET threads = {min(threads, SOURCE_READ_THREADS)}")
     try:
         for grouped in _source_batches(files):
@@ -2347,7 +2681,9 @@ def _insert_source_files(db: duckdb.DuckDBPyConnection,
 
 
 def _build_source_sql(db: duckdb.DuckDBPyConnection,
-                      grouped_files: dict[str, list[str]]) -> list[str]:
+                      grouped_files: dict[str, list[str]],
+                      agy_workspaces: dict[str, str | None] | None = None,
+                      has_agy_metadata: bool | None = None) -> list[str]:
     parts = []
     for tool_name, builder in SOURCES.values():
         paths = grouped_files.get(tool_name, [])
@@ -2372,6 +2708,28 @@ def _build_source_sql(db: duckdb.DuckDBPyConnection,
                 continue
             if tool_name == "Agy":
                 _load_agy_models(db, paths)
+                if agy_workspaces is not None and has_agy_metadata is not None:
+                    if has_agy_metadata:
+                        # Load only the sessions being parsed into a tiny temp table instead
+                        # of re-reading hundreds of Antigravity metadata JSON files in DuckDB.
+                        needed = {Path(p).parents[2].name for p in paths}
+                        db.execute(
+                            f"CREATE OR REPLACE TEMP TABLE {AGY_METADATA_TABLE} "
+                            "(session VARCHAR, workspace_path VARCHAR)"
+                        )
+                        meta_rows = [
+                            (s, agy_workspaces[s]) for s in needed if s in agy_workspaces
+                        ]
+                        if meta_rows:
+                            insert_rows(db, AGY_METADATA_TABLE, meta_rows)
+                        parts.append(builder(_sql_file_list(paths), models_table=AGY_MODELS_TABLE,
+                                             usage_table=AGY_USAGE_TABLE,
+                                             metadata_table=AGY_METADATA_TABLE))
+                    else:
+                        parts.append(builder(_sql_file_list(paths), metadata_expr="",
+                                             models_table=AGY_MODELS_TABLE,
+                                             usage_table=AGY_USAGE_TABLE))
+                    continue
                 parts.append(builder(_sql_file_list(paths), models_table=AGY_MODELS_TABLE,
                                      usage_table=AGY_USAGE_TABLE))
                 continue
@@ -2428,14 +2786,18 @@ def _path_table(db: duckdb.DuckDBPyConnection, name: str, paths: list[str]) -> N
 
 
 def _rebuild_tokens(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot],
-                    timer: DebugTimer) -> set[str]:
+                    timer: DebugTimer,
+                    agy_workspaces: dict[str, str | None] | None = None,
+                    has_agy_metadata: bool | None = None,
+                    vanished_source_view: str | None = None) -> set[str]:
     """Rebuild the table from source files, returning the AOP results left unread."""
     unmigrated = _unmigrated_aop_results(db, files)
     files = {path: snapshot for path, snapshot in files.items() if path not in unmigrated}
     _empty_tokens_table(db)
     with timer.span("build tokens table", f"{len(files)} files"):
-        _insert_source_files(db, files)
-    _carry_over_vanished_rows(db, files, timer)
+        _insert_source_files(db, files, agy_workspaces=agy_workspaces,
+                             has_agy_metadata=has_agy_metadata)
+    _carry_over_vanished_rows(db, files, timer, source_view=vanished_source_view)
     _drop_other_copies_of_aop_runs(db, list(files), timer)
     _drop_moved_codex_logs(db, files, timer)
     _count_claude_messages_once(db, timer)
@@ -2448,16 +2810,20 @@ def _rebuild_tokens(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapsh
 
 
 def _carry_over_vanished_rows(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot],
-                              timer: DebugTimer) -> None:
+                              timer: DebugTimer, source_view: str | None = None) -> None:
     """Keep the cached rows of source files this scan did not find.
 
     Tools prune their own logs, and AOP results are found relative to the working
     directory, so the cache can hold the only record of that usage.
     """
-    if not CACHE_FILE.exists():
+    if source_view is not None:
+        source_sql = source_view
+    elif CACHE_FILE.exists():
+        cache = _sql_literal(CACHE_FILE.as_posix())
+        source_sql = f"read_parquet({cache})"
+    else:
         return
-    cache = _sql_literal(CACHE_FILE.as_posix())
-    cached = {row[0] for row in db.sql(f"DESCRIBE SELECT * FROM read_parquet({cache})").fetchall()}
+    cached = {row[0] for row in db.sql(f"DESCRIBE SELECT * FROM {source_sql}").fetchall()}
     if "source_file" not in cached:
         return
     current = {row[0] for row in db.sql("DESCRIBE tokens").fetchall()}
@@ -2466,7 +2832,7 @@ def _carry_over_vanished_rows(db: duckdb.DuckDBPyConnection, files: dict[str, So
         _path_table(db, "scanned_sources", list(files))
         db.execute(f"""
             INSERT INTO tokens BY NAME
-            SELECT {columns} FROM read_parquet({cache})
+            SELECT {columns} FROM {source_sql}
             WHERE source_file IS NOT NULL
               AND source_file NOT IN (SELECT path FROM scanned_sources)
         """)
@@ -2744,98 +3110,27 @@ def _native_logs_of_aop_sessions(files: dict[str, SourceSnapshot],
             and not sessions.isdisjoint(SESSION_ID.findall(path))]
 
 
-def _delete_source_files(db: duckdb.DuckDBPyConnection, paths: list[str],
-                         timer: DebugTimer) -> None:
-    if not paths:
-        return
-    with timer.span("drop changed rows", f"{len(paths)} files"):
-        db.execute(f"DELETE FROM tokens WHERE source_file IN ({', '.join(_sql_literal(p) for p in paths)})")
-
-
 def _append_source_files(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot],
-                         timer: DebugTimer, real_paths: dict[str, str] | None = None) -> None:
+                         timer: DebugTimer, real_paths: dict[str, str] | None = None,
+                         target_table: str = "tokens",
+                         agy_workspaces: dict[str, str | None] | None = None,
+                         has_agy_metadata: bool | None = None) -> None:
     """Parse files into the table; rows from a copy at a key of `real_paths` name the
     file it was copied from."""
     if not files:
         return
     with timer.span("append changed files", f"{len(files)} files"):
-        _insert_source_files(db, files)
+        _insert_source_files(db, files, target_table=target_table,
+                             agy_workspaces=agy_workspaces,
+                             has_agy_metadata=has_agy_metadata)
         if real_paths:
             db.execute("CREATE OR REPLACE TEMP TABLE copied_logs (copy VARCHAR, path VARCHAR)")
             insert_rows(db, "copied_logs", real_paths.items())
-            db.execute("""
-                UPDATE tokens SET source_file = copied_logs.path FROM copied_logs
-                WHERE tokens.source_file = copied_logs.copy
+            db.execute(f"""
+                UPDATE {target_table} SET source_file = copied_logs.path FROM copied_logs
+                WHERE {target_table}.source_file = copied_logs.copy
             """)
             db.execute("DROP TABLE copied_logs")
-
-
-def _read_changed_files(db: duckdb.DuckDBPyConnection, files: dict[str, SourceSnapshot],
-                        positions: dict[str, ReadPosition], timer: DebugTimer) -> None:
-    """Replace the rows of changed files, reading append-only logs from their positions.
-
-    Each log's unread lines are copied beside the cache under a path ending in the log's
-    own, so the parsers derive the same sessions and projects from its name.
-    """
-    # A compressed log cannot be read from a position, so it is read whole.
-    logs = {path: snapshot for path, snapshot in files.items()
-            if snapshot.tool in APPEND_ONLY_TOOLS and not path.endswith(".zst")}
-    # A file deleted since the scan keeps its cached rows rather than losing them unread.
-    others = {path: snapshot for path, snapshot in files.items()
-              if path not in logs and os.path.exists(path)}
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix="new-lines-") as copies:
-        staged: dict[str, SourceSnapshot] = {}
-        real_paths: dict[str, str] = {}
-        from_start = []
-        with timer.span("copy new log lines", f"{len(logs)} logs"):
-            for index, (path, snapshot) in enumerate(sorted(logs.items())):
-                mirror = Path(copies, str(index), path.lstrip("/").replace(":", ""))
-                try:
-                    positions[path], whole = _stage_log(path, snapshot.tool,
-                                                        positions.get(path), mirror)
-                except OSError:
-                    # Gone or unreadable since the scan: its cached rows stay.
-                    positions.pop(path, None)
-                    continue
-                if whole:
-                    from_start.append(path)
-                if mirror.stat().st_size:
-                    staged[mirror.as_posix()] = snapshot
-                    real_paths[mirror.as_posix()] = path
-        _keep_run_attribution(db, list(files))
-        _delete_source_files(db, [*others, *from_start], timer)
-        _append_source_files(db, {**others, **staged}, timer, real_paths)
-        _restore_run_attribution(db)
-
-
-# A native log in an AOP state root took its run's project from the run's AOP rows, which
-# the dedup then dropped, so rows read from it again take the project its rows had.
-def _keep_run_attribution(db: duckdb.DuckDBPyConnection, paths: list[str]) -> None:
-    _path_table(db, "changed_sources", paths)
-    db.execute(f"""
-        CREATE OR REPLACE TEMP TABLE run_attribution AS
-        SELECT tool, session, any_value(project) AS project,
-               any_value(project_path) AS project_path,
-               any_value(execution_type) AS execution_type
-        FROM tokens
-        WHERE coalesce(source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
-          AND session IS NOT NULL
-          AND source_file IN (SELECT path FROM changed_sources)
-        GROUP BY ALL
-    """)
-    db.execute("DROP TABLE changed_sources")
-
-
-def _restore_run_attribution(db: duckdb.DuckDBPyConnection) -> None:
-    db.execute(f"""
-        UPDATE tokens SET project = run.project, project_path = run.project_path,
-                          execution_type = run.execution_type
-        FROM run_attribution AS run
-        WHERE coalesce(tokens.source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
-          AND tokens.tool = run.tool AND tokens.session = run.session
-    """)
-    db.execute("DROP TABLE run_attribution")
 
 
 # DuckDB's own default is 80% of the machine's memory, which a shared host cannot spare.
@@ -2909,130 +3204,1421 @@ def load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool,
         _load_tokens(db, refresh, timer)
 
 
-def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer) -> None:
-    files, dir_count, scan_seconds = scan_source_files()
-    timer.record("scan source mtimes", scan_seconds,
-                 f"{len(files)} files in {dir_count} dirs")
-    with timer.span("read Antigravity metadata"):
-        agy_workspaces = _agy_session_workspaces(db)
+def _split_aop_path(path: str) -> tuple[str, str]:
+    idx = path.rfind("/")
+    if idx < 0:
+        return "", path
+    return path[:idx], path[idx + 1:]
 
-    meta = _load_cache_meta()
-    positions = dict(meta[3]) if meta else {}
-    # Known files this scan did not find; their rows are kept. Only those missing since the
-    # last cache write are reported, since most stay missing for good.
-    missing = sorted(path for path in (meta[1] if meta else {}) if path not in files)
-    previously_missing = meta[4] if meta else None
-    newly_missing = ([] if previously_missing is None
-                     else [path for path in missing if path not in previously_missing])
 
-    def with_missing(detail: str) -> str:
-        if not newly_missing:
-            return detail
-        note = f"{len(newly_missing)} files no longer on disk, their rows kept"
-        return f"{detail}, {note}" if detail else note
-
-    def rebuild(detail: str = "") -> None:
-        unread = _rebuild_tokens(db, files, timer)
-        _write_cache(db, known(unread), _positions_after_full_read(files), timer,
-                     "rebuilt cache", with_missing(detail), missing, agy_workspaces)
-
-    def known(unread: set[str]) -> dict[str, SourceSnapshot]:
-        # Files a scan no longer finds, or could not read, stay known with their last
-        # snapshot, so their rows are kept and a file that reappears unchanged is not
-        # loaded again.
-        return {**(meta[1] if meta else {}),
-                **{path: snapshot for path, snapshot in files.items() if path not in unread}}
-
-    if refresh:
-        timer.note("cache refresh forced by --refresh")
-        rebuild("--refresh")
-        return
-
-    cache_mt = CACHE_FILE.stat().st_mtime if CACHE_FILE.exists() else 0.0
-    newest_source = max((meta.mtime_ns / 1e9 for meta in files.values()), default=0.0)
-
-    if CACHE_FILE.exists() and meta and meta[0] == CACHE_SCHEMA_VERSION:
-        _, cached_files, cached_basis, _, _, cached_workspaces = meta
-        # Price data changed since the cache was written: reprice every row.
-        reprice = cached_basis != cache_pricing_key()
-        changed = sorted(
-            path for path, snapshot in files.items()
-            if cached_files.get(path) != snapshot
+def _write_positions_to_db(conn: sqlite3.Connection,
+                           positions: dict[str, ReadPosition],
+                           replace_all: bool = False) -> None:
+    if replace_all:
+        conn.execute("DELETE FROM read_positions")
+    if positions:
+        conn.executemany(
+            "INSERT OR REPLACE INTO read_positions (path, offset, checkpoint, context_json) "
+            "VALUES (?, ?, ?, ?)",
+            (
+                (path, pos.offset, pos.checkpoint, json.dumps([list(s) for s in pos.context]))
+                for path, pos in positions.items()
+            ),
         )
-        # A session's rows also depend on the workspace Antigravity's metadata gives it.
-        changed = sorted({*changed, *_agy_transcripts_to_reread(files, cached_workspaces,
-                                                                agy_workspaces)})
-        if not changed:
-            with timer.span("load parquet cache", CACHE_FILE.as_posix()):
-                db.execute(f"CREATE TABLE tokens AS FROM '{CACHE_FILE.as_posix()}'")
-            if reprice:
-                with timer.span("reprice rows", pricing_basis()):
-                    price_tokens(db, all_rows=True)
-                _write_cache(db, known(set()), positions, timer, "repriced cache",
-                             with_missing(pricing_basis()), missing, agy_workspaces)
-                return
-            print("  (cached)", file=sys.stderr)
-            timer.note(
-                f"cache hit: {len(files)} source files unchanged since cache {_fmt_debug_ts(cache_mt)}"
+
+
+def _load_positions_from_db(conn: sqlite3.Connection,
+                            paths: Iterable[str] | None = None) -> dict[str, ReadPosition]:
+    if paths is None:
+        rows = conn.execute("SELECT path, offset, checkpoint, context_json FROM read_positions")
+    else:
+        path_list = list(paths)
+        if not path_list:
+            return {}
+        placeholders = ", ".join("?" for _ in path_list)
+        rows = conn.execute(
+            f"SELECT path, offset, checkpoint, context_json FROM read_positions "
+            f"WHERE path IN ({placeholders})",
+            path_list,
+        )
+    return {
+        str(path): ReadPosition(
+            int(offset),
+            str(checkpoint),
+            tuple(tuple(map(int, span)) for span in json.loads(context_json)),
+        )
+        for path, offset, checkpoint, context_json in rows
+    }
+
+
+def _scan_aop_dir_inodes(dirs: Iterable[str]) -> tuple[dict[tuple[str, str], int], list[tuple[str, int, int]]]:
+    """Read (dir, name) -> inode and dir_stamps for AOP archive directories in one scandir pass
+    each, with zero per-file stat() syscalls."""
+    inodes: dict[tuple[str, str], int] = {}
+    stamps: list[tuple[str, int, int]] = []
+    for dir_posix in dirs:
+        try:
+            dir_st = os.stat(dir_posix)
+        except OSError:
+            continue
+        try:
+            with os.scandir(dir_posix) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".json"):
+                        inodes[(dir_posix, entry.name)] = entry.inode()
+        except OSError:
+            continue
+        stamps.append((dir_posix, dir_st.st_mtime_ns, dir_st.st_size))
+    return inodes, stamps
+
+
+def _migrate_legacy_cache(
+    db: duckdb.DuckDBPyConnection,
+    legacy_meta: tuple[int, dict[str, SourceSnapshot], str, dict[str, ReadPosition],
+                       set[str] | None, dict[str, str | None] | None],
+    timer: DebugTimer,
+) -> sqlite3.Connection:
+    """Migrate an existing tokens.parquet + tokens-meta.json cache into cache.sqlite3 +
+    sorted Parquet segments without losing any rows or touching the legacy files."""
+    version, cached_files, cached_basis, positions, missing, workspaces = legacy_meta
+    missing_set = missing or set()
+    conn = token_cache.open_cache_db(CACHE_DIR)
+    cache_pq = _sql_literal(CACHE_FILE.as_posix())
+
+    with timer.span("migrate legacy cache", CACHE_FILE.as_posix()):
+        db.execute(f"CREATE OR REPLACE TEMP TABLE _mig_tokens AS FROM read_parquet({cache_pq})")
+        token_cache.ensure_priced_columns(db, "_mig_tokens")
+        seg_id = token_cache.next_segment_id(conn)
+        seg_name = f"base-{seg_id:06d}.parquet"
+        seg_path = token_cache.segments_dir_path(CACHE_DIR) / seg_name
+        cols = token_cache.select_priced_columns_sql()
+        row_count = token_cache.write_segment_parquet(
+            db, f"SELECT {cols} FROM _mig_tokens", seg_path, sort=True
+        )
+        token_cache.populate_derived_metadata(db, conn, table="_mig_tokens")
+        db.execute("DROP TABLE _mig_tokens")
+
+        conn.execute("DELETE FROM segments")
+        conn.execute(
+            "INSERT INTO segments (id, filename, row_count, is_base) VALUES (?, ?, ?, 1)",
+            (seg_id, seg_name, row_count),
+        )
+        conn.execute("DELETE FROM source_files")
+        conn.execute("DELETE FROM aop_files")
+        aop_dirs = {
+            _split_aop_path(path)[0]
+            for path, snap in cached_files.items()
+            if snap.tool == AOP_RESULT_TOOL
+        }
+        aop_inodes, dir_stamps = _scan_aop_dir_inodes(aop_dirs)
+        non_aop_rows = []
+        aop_rows = []
+        for path, snap in cached_files.items():
+            is_miss = 1 if path in missing_set else 0
+            if snap.tool == AOP_RESULT_TOOL:
+                d, name = _split_aop_path(path)
+                aop_rows.append((d, name, snap.mtime_ns, snap.size, aop_inodes.get((d, name), 0), is_miss))
+            else:
+                non_aop_rows.append((path, snap.tool, snap.mtime_ns, snap.size, is_miss))
+        if non_aop_rows:
+            conn.executemany(
+                "INSERT INTO source_files (path, tool, mtime_ns, size, missing) "
+                "VALUES (?, ?, ?, ?, ?)",
+                non_aop_rows,
             )
-            return
+        if aop_rows:
+            conn.executemany(
+                "INSERT INTO aop_files (dir, name, mtime_ns, size, inode, missing) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                aop_rows,
+            )
+        if dir_stamps:
+            conn.executemany(
+                "INSERT OR REPLACE INTO dir_stamps (dir, mtime_ns, size) VALUES (?, ?, ?)",
+                dir_stamps,
+            )
+        _write_positions_to_db(conn, positions, replace_all=True)
+        conn.execute("DELETE FROM agy_workspaces")
+        if workspaces:
+            conn.executemany(
+                "INSERT INTO agy_workspaces (session, workspace_path) VALUES (?, ?)",
+                workspaces.items(),
+            )
+        token_cache.set_meta(conn, {
+            "cache_format": str(token_cache.CACHE_FORMAT_VERSION),
+            "schema_version": str(version),
+            "pricing_basis": cached_basis,
+        })
+        conn.commit()
+    return conn
 
-        # A changed AOP result may no longer shadow its session's native logs, whose rows
-        # the dedup dropped, so those logs are read again whole with it.
-        shadowed = _native_logs_of_aop_sessions(files, cached_files, changed)
-        if shadowed:
-            timer.note(f"AOP results changed; reading {len(shadowed)} native logs of their "
-                       "sessions again")
-            for path in shadowed:
-                positions.pop(path, None)
-            changed = sorted(set(changed) | set(shadowed))
 
-        with timer.span("load parquet cache", CACHE_FILE.as_posix()):
-            db.execute(f"CREATE TABLE tokens AS FROM '{CACHE_FILE.as_posix()}'")
-        if not _table_has_source_file(db):
-            timer.note("cache schema missing source_file; rebuilding")
-            db.execute("DROP TABLE tokens")
-            rebuild("schema migration")
-            return
-
-        timer.note(
-            f"incremental update: {len(changed)} changed, {len(missing)} known files missing and kept; newest source {_fmt_debug_ts(newest_source)}"
-        )
-        unread = _unmigrated_aop_results(db, {path: files[path] for path in changed})
-        changed = [path for path in changed if path not in unread]
-        _read_changed_files(db, {path: files[path] for path in changed}, positions, timer)
-        _drop_other_copies_of_aop_runs(db, changed, timer)
-        _drop_moved_codex_logs(db, {path: files[path] for path in changed}, timer)
+def _compact_cache(
+    db: duckdb.DuckDBPyConnection,
+    conn: sqlite3.Connection,
+    timer: DebugTimer,
+    *,
+    reprice: bool = False,
+) -> int:
+    """Compact all active segments and tombstones into one sorted base Parquet segment."""
+    with timer.span("compact cache"):
+        token_cache.expose_tokens_view(db, conn, CACHE_DIR, "_pre_compact")
+        db.execute("CREATE OR REPLACE TEMP TABLE tokens AS SELECT * FROM _pre_compact")
+        db.execute("DROP VIEW _pre_compact")
+        token_cache.ensure_priced_columns(db, "tokens")
         _count_claude_messages_once(db, timer)
         _name_claude_projects(db, timer)
         _deduplicate_aop(db, timer)
         _mark_codex_credits(db, timer)
-        with timer.span("price rows"):
-            price_tokens(db, all_rows=reprice)
-        _write_cache(
-            db,
-            known(unread),
-            positions,
-            timer,
-            "updated cache",
-            with_missing(f"{len(changed)} changed"),
-            missing,
-            agy_workspaces,
+        if reprice:
+            with timer.span("reprice rows", pricing_basis()):
+                price_tokens(db, all_rows=True)
+        seg_id = token_cache.next_segment_id(conn)
+        seg_name = f"base-{seg_id:06d}.parquet"
+        seg_path = token_cache.segments_dir_path(CACHE_DIR) / seg_name
+        cols = token_cache.select_priced_columns_sql()
+        row_count = token_cache.write_segment_parquet(
+            db, f"SELECT {cols} FROM tokens", seg_path, sort=True
         )
-        return
+        token_cache.populate_derived_metadata(db, conn, table="tokens")
+        db.execute("DROP TABLE tokens")
 
-    if CACHE_FILE.exists():
-        if meta is None:
-            timer.note("cache metadata missing or invalid; rebuilding")
-        else:
-            timer.note(f"cache metadata version {meta[0]} != {CACHE_SCHEMA_VERSION}; rebuilding")
-        timer.note(
-            f"cache stale: newest source {_fmt_debug_ts(newest_source)} > cache {_fmt_debug_ts(cache_mt)}"
+        conn.execute("DELETE FROM file_tombstones")
+        conn.execute("DELETE FROM message_tombstones")
+        conn.execute("DELETE FROM session_tombstones")
+        conn.execute("DELETE FROM segments")
+        conn.execute(
+            "INSERT INTO segments (id, filename, row_count, is_base) VALUES (?, ?, ?, 1)",
+            (seg_id, seg_name, row_count),
         )
+        if reprice:
+            token_cache.set_meta(conn, {"pricing_basis": cache_pricing_key()})
+        conn.commit()
+        token_cache.cleanup_unreferenced_segments(CACHE_DIR, conn)
+        return row_count
+
+
+def _scan_sources_incremental(
+    conn: sqlite3.Connection,
+) -> tuple[
+    dict[str, SourceSnapshot],
+    dict[str, tuple[SourceSnapshot, int]],
+    list[str],
+    list[str],
+    dict[str, tuple[int, int]],
+    int,
+    int,
+    float,
+]:
+    """Scan all source trees incrementally against `conn`.
+
+    Returns:
+        non_aop_current: all currently present non-AOP files -> SourceSnapshot
+        aop_changed: changed/new AOP result paths -> (SourceSnapshot, inode)
+        aop_newly_missing: AOP result paths that vanished since the last scan
+        non_aop_newly_missing: non-AOP paths that vanished since the last scan
+        updated_dir_stamps: AOP archive dir_posix -> (mtime_ns, size)
+        total_file_count: total live files across all trees
+        dir_count: number of scanned trees
+        elapsed: scan duration in seconds
+    """
+    started = time.perf_counter()
+    trees = _iter_source_trees()
+    non_aop_current, dir_count = _scan_non_aop_trees(trees)
+
+    cached_non_aop_present = {
+        str(row[0])
+        for row in conn.execute("SELECT path FROM source_files WHERE missing = 0")
+    }
+    non_aop_newly_missing = [p for p in cached_non_aop_present if p not in non_aop_current]
+
+    aop_changed: dict[str, tuple[SourceSnapshot, int]] = {}
+    aop_newly_missing: list[str] = []
+    updated_dir_stamps: dict[str, tuple[int, int]] = {}
+    total_aop_live = 0
+
+    dir_stamps = {
+        str(row[0]): (int(row[1]), int(row[2]))
+        for row in conn.execute("SELECT dir, mtime_ns, size FROM dir_stamps")
+    }
+    seen_aop_dirs: set[str] = set()
+
+    for tool, root, _ in trees:
+        if tool != AOP_RESULT_TOOL:
+            continue
+        dir_posix = root.as_posix().rstrip("/")
+        if dir_posix in seen_aop_dirs:
+            continue
+        seen_aop_dirs.add(dir_posix)
+        dir_count += 1
+        try:
+            dir_st = os.stat(root)
+        except OSError:
+            # Directory gone: mark any live files under it as newly missing.
+            for (name,) in conn.execute(
+                "SELECT name FROM aop_files WHERE dir = ? AND missing = 0", (dir_posix,)
+            ):
+                aop_newly_missing.append(f"{dir_posix}/{name}")
+            continue
+
+        stamp = (dir_st.st_mtime_ns, dir_st.st_size)
+        cached_count = int(
+            conn.execute(
+                "SELECT count(*) FROM aop_files WHERE dir = ? AND missing = 0", (dir_posix,)
+            ).fetchone()[0]
+        )
+
+        if cached_count > token_cache.AOP_FAST_SCAN_THRESHOLD and dir_stamps.get(dir_posix) == stamp:
+            # Large AOP archive whose directory mtime and size did not change: nothing was
+            # added, deleted, or atomically replaced since the last scan.
+            total_aop_live += cached_count
+            continue
+
+        if cached_count > token_cache.AOP_FAST_SCAN_THRESHOLD:
+            known_inodes: dict[str, int] = {
+                str(name): int(ino)
+                for name, ino in conn.execute(
+                    "SELECT name, inode FROM aop_files WHERE dir = ? AND missing = 0",
+                    (dir_posix,),
+                )
+            }
+            seen_known = 0
+            replaced_names: set[str] = set()
+            live_in_dir = 0
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if not name.endswith(".json"):
+                            continue
+                        live_in_dir += 1
+                        expected_ino = known_inodes.get(name)
+                        ino = entry.inode()
+                        if expected_ino is not None and expected_ino != 0 and ino == expected_ino:
+                            seen_known += 1
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            live_in_dir -= 1
+                            continue
+                        if expected_ino is not None:
+                            replaced_names.add(name)
+                        aop_changed[f"{dir_posix}/{name}"] = (
+                            SourceSnapshot(AOP_RESULT_TOOL, st.st_mtime_ns, st.st_size),
+                            st.st_ino,
+                        )
+            except OSError:
+                continue
+            total_aop_live += live_in_dir
+            if seen_known + len(replaced_names) < len(known_inodes):
+                present_names: set[str] = set()
+                try:
+                    with os.scandir(root) as entries:
+                        for entry in entries:
+                            if entry.name.endswith(".json"):
+                                present_names.add(entry.name)
+                except OSError:
+                    pass
+                for name in known_inodes:
+                    if name not in present_names:
+                        aop_newly_missing.append(f"{dir_posix}/{name}")
+            updated_dir_stamps[dir_posix] = stamp
+        else:
+            # Small archive (including tests): stat every entry so in-place edits are caught.
+            known_rows: dict[str, tuple[int, int, int]] = {
+                str(name): (int(mtime_ns), int(size), int(missing))
+                for name, mtime_ns, size, missing in conn.execute(
+                    "SELECT name, mtime_ns, size, missing FROM aop_files WHERE dir = ?",
+                    (dir_posix,),
+                )
+            }
+            present_names = set()
+            try:
+                with os.scandir(root) as entries:
+                    for entry in entries:
+                        name = entry.name
+                        if not name.endswith(".json"):
+                            continue
+                        try:
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        present_names.add(name)
+                        total_aop_live += 1
+                        cached = known_rows.get(name)
+                        if cached is None or cached[0] != st.st_mtime_ns or cached[1] != st.st_size:
+                            aop_changed[f"{dir_posix}/{name}"] = (
+                                SourceSnapshot(AOP_RESULT_TOOL, st.st_mtime_ns, st.st_size),
+                                st.st_ino,
+                            )
+                        elif cached[2] == 1:
+                            # File reappeared unchanged; clear its missing flag via aop_changed?
+                            # No need to re-parse; clear missing flag below.
+                            conn.execute(
+                                "UPDATE aop_files SET missing = 0, inode = ? WHERE dir = ? AND name = ?",
+                                (st.st_ino, dir_posix, name),
+                            )
+            except OSError:
+                continue
+            for name, (_, _, is_miss) in known_rows.items():
+                if not is_miss and name not in present_names:
+                    aop_newly_missing.append(f"{dir_posix}/{name}")
+            updated_dir_stamps[dir_posix] = stamp
+
+    # Any previously known AOP dir that is no longer in _iter_source_trees() has its live
+    # files marked missing (while keeping their rows!).
+    for (dir_posix,) in conn.execute(
+        "SELECT DISTINCT dir FROM aop_files WHERE missing = 0"
+    ).fetchall():
+        d = str(dir_posix)
+        if d not in seen_aop_dirs:
+            for (name,) in conn.execute(
+                "SELECT name FROM aop_files WHERE dir = ? AND missing = 0", (d,)
+            ):
+                aop_newly_missing.append(f"{d}/{name}")
+
+    return (
+        non_aop_current,
+        aop_changed,
+        aop_newly_missing,
+        non_aop_newly_missing,
+        updated_dir_stamps,
+        len(non_aop_current) + total_aop_live,
+        dir_count,
+        time.perf_counter() - started,
+    )
+
+
+def _apply_incremental_postprocessing(
+    db: duckdb.DuckDBPyConnection,
+    conn: sqlite3.Connection,
+    changed_files: dict[str, SourceSnapshot],
+    existing_seg_ids: list[int],
+    timer: DebugTimer,
+) -> bool:
+    """Apply scoped dedup, project naming, AOP attribution, and Codex credit marking to
+    `new_tokens` against `_existing_tokens`. Returns True if a compaction is required to
+    update earlier segments (rare out-of-order historical edits)."""
+    needs_compaction = False
+    changed_tools = {snap.tool for snap in changed_files.values()}
+    changed_paths = list(changed_files)
+
+    # 1. Drop other copies of AOP runs.
+    aop_paths = [p for p in changed_paths if _aop_run_id(p)]
+    if aop_paths:
+        run_sql = _aop_run_id_sql("source_file")
+        with timer.span("drop other copies of AOP runs"):
+            _path_table(db, "read_results", aop_paths)
+            if existing_seg_ids:
+                # Only scan rows from a different directory than the single archive dir
+                # when all changed AOP paths live in one directory (avoids running regexes
+                # over 1M+ rows in the same archive directory, where paths are unique).
+                aop_dirs = {_split_aop_path(p)[0] for p in aop_paths}
+                if len(aop_dirs) == 1:
+                    same_dir = next(iter(aop_dirs))
+                    dir_filter = (
+                        f"AND NOT starts_with(source_file, {_sql_literal(same_dir + '/')})"
+                    )
+                else:
+                    dir_filter = ""
+                old_copies = [
+                    str(r[0]) for r in db.execute(f"""
+                        SELECT DISTINCT source_file FROM _existing_tokens
+                        WHERE source_kind = 'aop'
+                          {dir_filter}
+                          AND source_file NOT IN (SELECT path FROM read_results)
+                          AND {run_sql} IN (SELECT {_aop_run_id_sql("path")} FROM read_results)
+                    """).fetchall()
+                ]
+                if old_copies:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO file_tombstones (segment_id, source_file) VALUES (?, ?)",
+                        ((sid, sf) for sid in existing_seg_ids for sf in old_copies),
+                    )
+            db.execute(f"""
+                DELETE FROM new_tokens
+                WHERE source_kind = 'aop' AND source_file IN (
+                    SELECT source_file FROM (
+                        SELECT source_file, min(source_file) OVER (PARTITION BY run) AS kept
+                        FROM (SELECT DISTINCT source_file, {run_sql} AS run FROM new_tokens
+                              WHERE source_kind = 'aop'
+                                AND source_file IN (SELECT path FROM read_results)))
+                    WHERE source_file != kept)
+            """)
+            db.execute("DROP TABLE read_results")
+
+    # 2. Drop moved/compressed Codex logs.
+    codex_paths = [p for p, snap in changed_files.items() if snap.tool == "Codex"]
+    if codex_paths and existing_seg_ids:
+        name_sql = "regexp_replace(regexp_extract(source_file, '[^/]+$'), '[.]zst$', '')"
+        with timer.span("drop moved Codex logs"):
+            _path_table(db, "read_logs", codex_paths)
+            moved = [
+                str(r[0]) for r in db.execute(f"""
+                    SELECT DISTINCT source_file FROM _existing_tokens
+                    WHERE tool = 'Codex' AND coalesce(source_kind, 'native') = 'native'
+                      AND source_file NOT IN (SELECT path FROM read_logs)
+                      AND {name_sql} IN (
+                          SELECT regexp_replace(regexp_extract(path, '[^/]+$'), '[.]zst$', '')
+                          FROM read_logs)
+                """).fetchall()
+            ]
+            db.execute("DROP TABLE read_logs")
+            if moved:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO file_tombstones (segment_id, source_file) VALUES (?, ?)",
+                    ((sid, sf) for sid in existing_seg_ids for sf in moved),
+                )
+
+    # 3. Count Claude messages once (scoped to message_ids present in new_tokens).
+    if "Claude Code" in changed_tools:
+        with timer.span("count Claude messages once"):
+            db.execute("""
+                DELETE FROM new_tokens WHERE rowid IN (
+                    SELECT rowid FROM (
+                        SELECT rowid, row_number() OVER (
+                            PARTITION BY message_id
+                            ORDER BY output_tokens DESC, source_file, timestamp) AS copy
+                        FROM new_tokens
+                        WHERE tool = 'Claude Code' AND message_id IS NOT NULL
+                          AND coalesce(source_kind, 'native') = 'native')
+                    WHERE copy > 1)
+            """)
+            if existing_seg_ids:
+                dups = db.execute("""
+                    WITH new_msgs AS (
+                        SELECT message_id, output_tokens, source_file, timestamp
+                        FROM new_tokens
+                        WHERE tool = 'Claude Code' AND message_id IS NOT NULL
+                          AND coalesce(source_kind, 'native') = 'native'
+                    )
+                    SELECT e.source_file, e.message_id, e.output_tokens, e.timestamp,
+                           n.source_file, n.output_tokens, n.timestamp
+                    FROM _existing_tokens e
+                    JOIN new_msgs n ON e.message_id = n.message_id
+                    WHERE e.tool = 'Claude Code'
+                      AND coalesce(e.source_kind, 'native') = 'native'
+                """).fetchall()
+                drop_new_ids: list[str] = []
+                tomb_existing: list[tuple[str, str]] = []
+                for e_sf, mid, e_out, e_ts, n_sf, n_out, n_ts in dups:
+                    e_key = (-(e_out or 0), e_sf or "", e_ts or "")
+                    n_key = (-(n_out or 0), n_sf or "", n_ts or "")
+                    if e_key <= n_key:
+                        drop_new_ids.append(str(mid))
+                    else:
+                        tomb_existing.append((str(e_sf), str(mid)))
+                if drop_new_ids:
+                    lits = ", ".join(_sql_literal(m) for m in set(drop_new_ids))
+                    db.execute(
+                        f"DELETE FROM new_tokens WHERE tool = 'Claude Code' "
+                        f"AND coalesce(source_kind, 'native') = 'native' "
+                        f"AND message_id IN ({lits})"
+                    )
+                if tomb_existing:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO message_tombstones (segment_id, source_file, message_id) "
+                        "VALUES (?, ?, ?)",
+                        ((sid, sf, mid) for sid in existing_seg_ids for sf, mid in tomb_existing),
+                    )
+
+    # 4. Name Claude projects using cached launch directories.
+    if "Claude Code" in changed_tools:
+        with timer.span("name Claude projects"):
+            folder_map: dict[str, tuple[str, str]] = {
+                str(f): (str(d), str(p))
+                for f, d, p in conn.execute("SELECT folder, launch_dir, project FROM claude_folders")
+            }
+            new_reqs = db.execute(f"""
+                SELECT DISTINCT regexp_extract(source_file, '/projects/([^/]+)/', 1) AS folder,
+                       project_path AS cwd
+                FROM new_tokens
+                WHERE tool = 'Claude Code' AND coalesce(source_kind, 'native') = 'native'
+                  AND project_path IS NOT NULL AND NOT {AOP_STATE_ROOT_FILE}
+            """).fetchall()
+            updated_folders: dict[str, tuple[str, str]] = {}
+            for folder, cwd in new_reqs:
+                if not folder or not cwd:
+                    continue
+                launch_dir = token_cache.claude_launch_dir(str(folder), str(cwd))
+                if not launch_dir:
+                    continue
+                proj = launch_dir.rsplit("/", 1)[-1].lower()
+                prev = folder_map.get(str(folder))
+                if prev is None:
+                    folder_map[str(folder)] = (launch_dir, proj)
+                    updated_folders[str(folder)] = (launch_dir, proj)
+                elif launch_dir < prev[0]:
+                    folder_map[str(folder)] = (launch_dir, proj)
+                    updated_folders[str(folder)] = (launch_dir, proj)
+                    needs_compaction = True
+            if updated_folders:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO claude_folders (folder, launch_dir, project) "
+                    "VALUES (?, ?, ?)",
+                    ((f, d, p) for f, (d, p) in updated_folders.items()),
+                )
+            new_folders = {
+                str(r[0]) for r in db.execute(f"""
+                    SELECT DISTINCT regexp_extract(source_file, '/projects/([^/]+)/', 1)
+                    FROM new_tokens
+                    WHERE tool = 'Claude Code' AND coalesce(source_kind, 'native') = 'native'
+                      AND NOT {AOP_STATE_ROOT_FILE}
+                """).fetchall() if r[0]
+            }
+            applicable = [(f, folder_map[f][1]) for f in new_folders if f in folder_map]
+            if applicable:
+                db.execute("CREATE OR REPLACE TEMP TABLE _claude_proj (folder VARCHAR, project VARCHAR)")
+                insert_rows(db, "_claude_proj", applicable)
+                db.execute(f"""
+                    UPDATE new_tokens SET project = p.project
+                    FROM _claude_proj p
+                    WHERE new_tokens.tool = 'Claude Code'
+                      AND coalesce(new_tokens.source_kind, 'native') = 'native'
+                      AND regexp_extract(new_tokens.source_file, '/projects/([^/]+)/', 1) = p.folder
+                      AND NOT {AOP_STATE_ROOT_FILE}
+                """)
+                db.execute("DROP TABLE _claude_proj")
+
+    # 5. Deduplicate AOP sessions & preserve state-root run attribution.
+    if changed_tools & {AOP_RESULT_TOOL, *SESSION_LOG_TOOLS}:
+        with timer.span("deduplicate AOP sessions"):
+            # Apply previously cached run_attribution to any state-root native rows in new_tokens.
+            state_root_sessions = db.execute(f"""
+                SELECT DISTINCT tool, session FROM new_tokens
+                WHERE coalesce(source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
+                  AND session IS NOT NULL
+            """).fetchall()
+            if state_root_sessions:
+                cached_attrs = []
+                for t, s in state_root_sessions:
+                    row = conn.execute(
+                        "SELECT project, project_path, execution_type FROM run_attribution "
+                        "WHERE tool = ? AND session = ?",
+                        (t, s),
+                    ).fetchone()
+                    if row:
+                        cached_attrs.append((t, s, row[0], row[1], row[2]))
+                if cached_attrs:
+                    db.execute(
+                        "CREATE OR REPLACE TEMP TABLE _cached_attr "
+                        "(tool VARCHAR, session VARCHAR, project VARCHAR, project_path VARCHAR, "
+                        "execution_type VARCHAR)"
+                    )
+                    insert_rows(db, "_cached_attr", cached_attrs)
+                    db.execute(f"""
+                        UPDATE new_tokens SET project = a.project, project_path = a.project_path,
+                                              execution_type = a.execution_type
+                        FROM _cached_attr a
+                        WHERE coalesce(new_tokens.source_kind, 'native') != 'aop'
+                          AND {AOP_STATE_ROOT_FILE}
+                          AND new_tokens.tool = a.tool AND new_tokens.session = a.session
+                    """)
+                    db.execute("DROP TABLE _cached_attr")
+
+            # Resolve empty-model AOP rows in new_tokens.
+            empty_aop = db.execute("""
+                SELECT count(*) FROM new_tokens
+                WHERE source_kind = 'aop' AND coalesce(model, '') = ''
+            """).fetchall()[0][0]
+            if empty_aop:
+                db.execute("""
+                    WITH native_all AS (
+                        SELECT tool, session, model, total_tokens FROM new_tokens
+                        WHERE coalesce(source_kind, 'native') != 'aop' AND coalesce(model, '') != ''
+                        UNION ALL
+                        SELECT tool, session, model, total_tokens FROM _existing_tokens
+                        WHERE coalesce(source_kind, 'native') != 'aop' AND coalesce(model, '') != ''
+                          AND (tool, session) IN (
+                              SELECT tool, session FROM new_tokens
+                              WHERE source_kind = 'aop' AND coalesce(model, '') = '')
+                    ),
+                    best AS (
+                        SELECT tool, session, arg_max(model, tokens) AS model
+                        FROM (SELECT tool, session, model, sum(total_tokens) AS tokens
+                              FROM native_all GROUP BY ALL)
+                        GROUP BY ALL
+                    )
+                    UPDATE new_tokens SET model = best.model
+                    FROM best
+                    WHERE new_tokens.source_kind = 'aop' AND coalesce(new_tokens.model, '') = ''
+                      AND new_tokens.tool = best.tool AND new_tokens.session = best.session
+                """)
+                still_empty = db.execute("""
+                    SELECT count(*) FROM new_tokens
+                    WHERE source_kind = 'aop' AND coalesce(model, '') = ''
+                """).fetchall()[0][0]
+                if still_empty:
+                    db.execute("""
+                        WITH daily_all AS (
+                            SELECT tool, date, model, total_tokens FROM new_tokens
+                            WHERE coalesce(source_kind, 'native') != 'aop' AND coalesce(model, '') != ''
+                            UNION ALL
+                            SELECT tool, date, model, total_tokens FROM _existing_tokens
+                            WHERE coalesce(source_kind, 'native') != 'aop' AND coalesce(model, '') != ''
+                              AND (tool, date) IN (
+                                  SELECT tool, date FROM new_tokens
+                                  WHERE source_kind = 'aop' AND coalesce(model, '') = '')
+                        ),
+                        daily AS (
+                            SELECT tool, date, arg_max(model, tokens) AS model
+                            FROM (SELECT tool, date, model, sum(total_tokens) AS tokens
+                                  FROM daily_all GROUP BY ALL)
+                            GROUP BY ALL
+                        )
+                        UPDATE new_tokens SET model = daily.model, model_assumed = true
+                        FROM daily
+                        WHERE new_tokens.source_kind = 'aop' AND coalesce(new_tokens.model, '') = ''
+                          AND new_tokens.tool = daily.tool AND new_tokens.date = daily.date
+                    """)
+
+            # State-root native rows take attribution from matching AOP rows and drop them.
+            if state_root_sessions:
+                db.execute(f"""
+                    CREATE OR REPLACE TEMP TABLE _sr_run AS
+                    SELECT tool, session, any_value(project) AS project,
+                           any_value(project_path) AS project_path,
+                           any_value(execution_type) AS execution_type
+                    FROM (
+                        SELECT tool, session, project, project_path, execution_type
+                        FROM new_tokens WHERE source_kind = 'aop'
+                        UNION ALL
+                        SELECT tool, session, project, project_path, execution_type
+                        FROM _existing_tokens WHERE source_kind = 'aop'
+                          AND (tool, session) IN (
+                              SELECT tool, session FROM new_tokens
+                              WHERE coalesce(source_kind, 'native') != 'aop'
+                                AND {AOP_STATE_ROOT_FILE})
+                    )
+                    GROUP BY tool, session
+                """)
+                sr_attrs = db.execute("SELECT * FROM _sr_run").fetchall()
+                if sr_attrs:
+                    db.execute(f"""
+                        UPDATE new_tokens SET project = r.project, project_path = r.project_path,
+                                              execution_type = r.execution_type
+                        FROM _sr_run r
+                        WHERE coalesce(new_tokens.source_kind, 'native') != 'aop'
+                          AND {AOP_STATE_ROOT_FILE}
+                          AND new_tokens.tool = r.tool AND new_tokens.session = r.session
+                    """)
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO run_attribution "
+                        "(tool, session, project, project_path, execution_type) VALUES (?, ?, ?, ?, ?)",
+                        sr_attrs,
+                    )
+                db.execute("DROP TABLE _sr_run")
+                db.execute(f"""
+                    DELETE FROM new_tokens
+                    WHERE source_kind = 'aop'
+                      AND (tool, session) IN (
+                          SELECT tool, session FROM new_tokens
+                          WHERE coalesce(source_kind, 'native') != 'aop'
+                            AND {AOP_STATE_ROOT_FILE})
+                """)
+                if existing_seg_ids:
+                    existing_aop_to_drop = db.execute(f"""
+                        SELECT DISTINCT tool, session FROM _existing_tokens
+                        WHERE source_kind = 'aop'
+                          AND (tool, session) IN (
+                              SELECT tool, session FROM new_tokens
+                              WHERE coalesce(source_kind, 'native') != 'aop'
+                                AND {AOP_STATE_ROOT_FILE})
+                    """).fetchall()
+                    if existing_aop_to_drop:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO session_tombstones (segment_id, tool, session, kind) "
+                            "VALUES (?, ?, ?, 'aop')",
+                            ((sid, str(t), str(s)) for sid in existing_seg_ids
+                             for t, s in existing_aop_to_drop),
+                        )
+
+            # New AOP rows whose (tool, session) already has a state-root native log in
+            # earlier segments: drop those AOP rows (and compact if attribution needs updating).
+            new_aop_sessions = db.execute("""
+                SELECT DISTINCT tool, session FROM new_tokens
+                WHERE source_kind = 'aop' AND session IS NOT NULL
+            """).fetchall()
+            if new_aop_sessions and existing_seg_ids:
+                sr_existing = db.execute(f"""
+                    SELECT DISTINCT tool, session FROM _existing_tokens
+                    WHERE coalesce(source_kind, 'native') != 'aop' AND {AOP_STATE_ROOT_FILE}
+                      AND (tool, session) IN (
+                          SELECT tool, session FROM new_tokens
+                          WHERE source_kind = 'aop' AND session IS NOT NULL)
+                """).fetchall()
+                if sr_existing:
+                    needs_compaction = True
+
+            # Remaining AOP rows in new_tokens shadow regular native rows in new_tokens and
+            # earlier segments.
+            if new_aop_sessions:
+                db.execute(f"""
+                    DELETE FROM new_tokens
+                    WHERE coalesce(source_kind, 'native') != 'aop'
+                      AND NOT ({AOP_STATE_ROOT_FILE})
+                      AND session IS NOT NULL
+                      AND (tool, session) IN (
+                          SELECT tool, session FROM new_tokens WHERE source_kind = 'aop')
+                """)
+                if existing_seg_ids:
+                    shadowed_existing = db.execute(f"""
+                        SELECT DISTINCT tool, session FROM _existing_tokens
+                        WHERE coalesce(source_kind, 'native') != 'aop'
+                          AND NOT ({AOP_STATE_ROOT_FILE})
+                          AND session IS NOT NULL
+                          AND (tool, session) IN (
+                              SELECT tool, session FROM new_tokens WHERE source_kind = 'aop')
+                    """).fetchall()
+                    if shadowed_existing:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO session_tombstones (segment_id, tool, session, kind) "
+                            "VALUES (?, ?, ?, 'native')",
+                            ((sid, str(t), str(s)) for sid in existing_seg_ids
+                             for t, s in shadowed_existing),
+                        )
+
+            # Regular native rows in new_tokens are shadowed if earlier segments already hold
+            # AOP rows for their (tool, session) (excluding AOP sessions just tombstoned above).
+            new_native_sessions = db.execute(f"""
+                SELECT DISTINCT tool, session FROM new_tokens
+                WHERE coalesce(source_kind, 'native') != 'aop'
+                  AND NOT ({AOP_STATE_ROOT_FILE})
+                  AND session IS NOT NULL
+            """).fetchall()
+            if new_native_sessions and existing_seg_ids:
+                shadowing_aop = db.execute(f"""
+                    SELECT DISTINCT tool, session FROM _existing_tokens
+                    WHERE source_kind = 'aop'
+                      AND (tool, session) IN (
+                          SELECT tool, session FROM new_tokens
+                          WHERE coalesce(source_kind, 'native') != 'aop'
+                            AND NOT ({AOP_STATE_ROOT_FILE})
+                            AND session IS NOT NULL)
+                """).fetchall()
+                if shadowing_aop:
+                    # Exclude any session whose AOP row we just tombstoned via state-root.
+                    tomb_aop = {
+                        (str(t), str(s))
+                        for t, s in conn.execute(
+                            "SELECT DISTINCT tool, session FROM session_tombstones WHERE kind = 'aop'"
+                        )
+                    }
+                    active_shadow = [(str(t), str(s)) for t, s in shadowing_aop if (str(t), str(s)) not in tomb_aop]
+                    if active_shadow:
+                        pairs = ", ".join(
+                            f"({_sql_literal(t)}, {_sql_literal(s)})" for t, s in active_shadow
+                        )
+                        db.execute(f"""
+                            DELETE FROM new_tokens
+                            WHERE coalesce(source_kind, 'native') != 'aop'
+                              AND NOT ({AOP_STATE_ROOT_FILE})
+                              AND (tool, session) IN ({pairs})
+                        """)
+                # If a native log arrived for a session whose existing AOP row had an assumed model,
+                # compact so the AOP row takes the real model from the native log.
+                assumed_hit = db.execute(f"""
+                    SELECT 1 FROM _existing_tokens
+                    WHERE source_kind = 'aop' AND coalesce(model_assumed, false)
+                      AND (tool, session) IN (
+                          SELECT tool, session FROM new_tokens
+                          WHERE coalesce(source_kind, 'native') != 'aop'
+                            AND session IS NOT NULL)
+                    LIMIT 1
+                """).fetchall()
+                if assumed_hit:
+                    needs_compaction = True
+
+    # 6. Mark Codex credits (only if new_tokens has Codex limit readings).
+    codex_limit_rows = db.execute("""
+        SELECT count(*),
+               bool_or(quota_limit_reached),
+               min(try_cast(timestamp AS TIMESTAMPTZ))::VARCHAR,
+               arg_min(source_file, struct_pack(t := try_cast(timestamp AS TIMESTAMPTZ), f := source_file)),
+               max(try_cast(timestamp AS TIMESTAMPTZ))::VARCHAR,
+               arg_max(source_file, struct_pack(t := try_cast(timestamp AS TIMESTAMPTZ), f := source_file)),
+               arg_max(quota_limit_reached, struct_pack(t := try_cast(timestamp AS TIMESTAMPTZ), f := source_file)),
+               min(date)
+        FROM new_tokens
+        WHERE tool = 'Codex' AND quota_limit_reached IS NOT NULL
+    """).fetchall()
+    codex_limit_bounds = codex_limit_rows[0] if codex_limit_rows else None
+    if codex_limit_bounds and codex_limit_bounds[0] > 0:
+        with timer.span("mark Codex credits"):
+            _, any_new_reached, min_ts, min_sf, max_ts, max_sf, max_reached, min_date = codex_limit_bounds
+            meta = token_cache.get_meta(conn)
+            prev_ts = meta.get("codex_last_limit_ts")
+            prev_sf = meta.get("codex_last_limit_file", "")
+            prev_reached = meta.get("codex_last_limit_reached")
+            in_order = (
+                not existing_seg_ids
+                or prev_ts is None
+                or (
+                    min_ts is not None
+                    and (prev_ts == "" or (min_ts, min_sf or "") > (prev_ts, prev_sf))
+                )
+            )
+            if in_order:
+                seed = "true" if (prev_reached is None or prev_reached == "1") else "false"
+                if any_new_reached:
+                    db.execute(f"""
+                        UPDATE new_tokens SET billing = marked.billing
+                        FROM (
+                            SELECT rowid AS id, CASE
+                                WHEN quota_limit_reached AND quota_has_credits
+                                 AND coalesce(lag(quota_limit_reached) OVER (
+                                         ORDER BY try_cast(timestamp AS TIMESTAMPTZ), source_file),
+                                     {seed})
+                                THEN 'credits' END AS billing
+                            FROM new_tokens
+                            WHERE tool = 'Codex' AND quota_limit_reached IS NOT NULL
+                        ) AS marked
+                        WHERE new_tokens.rowid = marked.id
+                    """)
+                token_cache.set_meta(conn, {
+                    "codex_last_limit_ts": "" if max_ts is None else str(max_ts),
+                    "codex_last_limit_file": "" if max_sf is None else str(max_sf),
+                    "codex_last_limit_reached": "1" if max_reached else "0",
+                })
+            else:
+                # Parallel Codex sessions often finish slightly out of chronological order.
+                # Only compact when a reached-limit reading is actually present in or after
+                # the new rows' window (otherwise every affected row has billing = NULL).
+                date_guard = f"AND date >= {_sql_literal(str(min_date))}" if min_date else ""
+                ts_guard = (
+                    f"AND try_cast(timestamp AS TIMESTAMPTZ) >= {_sql_literal(str(min_ts))}::TIMESTAMPTZ"
+                    if min_ts else ""
+                )
+                existing_reached = db.execute(f"""
+                    SELECT 1 FROM _existing_tokens
+                    WHERE tool = 'Codex' AND quota_limit_reached = true
+                      {date_guard} {ts_guard}
+                    LIMIT 1
+                """).fetchall()
+                if any_new_reached or existing_reached:
+                    needs_compaction = True
+                elif max_ts is not None and (prev_ts is None or prev_ts == "" or (max_ts, max_sf or "") > (prev_ts, prev_sf)):
+                    token_cache.set_meta(conn, {
+                        "codex_last_limit_ts": str(max_ts),
+                        "codex_last_limit_file": "" if max_sf is None else str(max_sf),
+                        "codex_last_limit_reached": "1" if max_reached else "0",
+                    })
+
+    return needs_compaction
+
+
+def _expose_cache_views(db: duckdb.DuckDBPyConnection, conn: sqlite3.Connection) -> None:
+    token_cache.expose_tokens_view(db, conn, CACHE_DIR, "_tokens_base")
+    db.execute("CREATE OR REPLACE TEMP VIEW tokens AS SELECT * FROM _tokens_base")
+
+
+def _load_tokens(db: duckdb.DuckDBPyConnection, refresh: bool, timer: DebugTimer) -> None:
+    db_exists = token_cache.cache_db_path(CACHE_DIR).exists()
+    conn: sqlite3.Connection | None = None
+    legacy_rebuild_needed = False
+
+    if db_exists:
+        conn = token_cache.open_cache_db(CACHE_DIR)
+        meta_map = token_cache.get_meta(conn)
+        if meta_map.get("cache_format") != str(token_cache.CACHE_FORMAT_VERSION):
+            legacy_rebuild_needed = True
+    elif CACHE_FILE.exists():
+        legacy_meta = _load_legacy_cache_meta()
+        if (not refresh and legacy_meta is not None
+                and legacy_meta[0] == CACHE_SCHEMA_VERSION):
+            conn = _migrate_legacy_cache(db, legacy_meta, timer)
+        else:
+            conn = token_cache.open_cache_db(CACHE_DIR)
+            legacy_rebuild_needed = True
+            if legacy_meta is None:
+                timer.note("cache metadata missing or invalid; rebuilding")
+            elif legacy_meta[0] != CACHE_SCHEMA_VERSION:
+                timer.note(
+                    f"cache metadata version {legacy_meta[0]} != {CACHE_SCHEMA_VERSION}; rebuilding"
+                )
     else:
+        conn = token_cache.open_cache_db(CACHE_DIR)
+        legacy_rebuild_needed = True
         timer.note(f"cache missing: {CACHE_FILE}")
 
-    rebuild()
+    try:
+        meta_map = token_cache.get_meta(conn)
+        schema_ok = meta_map.get("schema_version") == str(CACHE_SCHEMA_VERSION)
+        has_segments = bool(token_cache.active_segments(conn))
+        # Also treat a valid empty cache (0 rows, schema_ok) as valid, not needing rebuild.
+        cache_valid = (not legacy_rebuild_needed) and schema_ok and ("schema_version" in meta_map)
+
+        def full_rebuild(detail: str = "") -> None:
+            # Expose existing active segments (if any) BEFORE rebuilding so vanished rows survive!
+            vanished_view: str | None = None
+            if has_segments:
+                token_cache.expose_tokens_view(db, conn, CACHE_DIR, "_prev_tokens_for_carryover")
+                vanished_view = "_prev_tokens_for_carryover"
+
+            files, dir_count, scan_seconds = scan_source_files()
+            timer.record("scan source mtimes", scan_seconds,
+                         f"{len(files)} files in {dir_count} dirs")
+            with timer.span("read Antigravity metadata"):
+                agy_paths = _agy_metadata_paths()
+                agy_workspaces = token_cache.refresh_agy_workspaces(conn, agy_paths, write=True)
+
+            # Track previously known files that are now missing.
+            prev_non_aop: dict[str, tuple[str, int, int, int]] = {
+                str(p): (str(t), int(m), int(s), int(miss))
+                for p, t, m, s, miss in conn.execute(
+                    "SELECT path, tool, mtime_ns, size, missing FROM source_files"
+                )
+            }
+            prev_aop: dict[str, tuple[str, str, int, int, int, int]] = {
+                f"{str(d).rstrip('/')}/{n}": (str(d), str(n), int(m), int(s), int(ino), int(miss))
+                for d, n, m, s, ino, miss in conn.execute(
+                    "SELECT dir, name, mtime_ns, size, inode, missing FROM aop_files"
+                )
+            }
+            newly_missing_count = (
+                sum(1 for p, (_, _, _, miss) in prev_non_aop.items() if not miss and p not in files)
+                + sum(1 for p, (_, _, _, _, _, miss) in prev_aop.items() if not miss and p not in files)
+            )
+            if not prev_non_aop and not prev_aop and CACHE_META_FILE.exists():
+                legacy_m = _load_legacy_cache_meta()
+                if legacy_m is not None:
+                    prev_missing = legacy_m[4]
+                    if prev_missing is not None:
+                        newly_missing_count = sum(
+                            1 for p in legacy_m[1] if p not in files and p not in prev_missing
+                        )
+
+            unread = _rebuild_tokens(
+                db, files, timer,
+                agy_workspaces=agy_workspaces,
+                has_agy_metadata=bool(agy_paths),
+                vanished_source_view=vanished_view,
+            )
+            if vanished_view is not None:
+                db.execute(f"DROP VIEW {vanished_view}")
+
+            token_cache.ensure_priced_columns(db, "tokens")
+            seg_id = token_cache.next_segment_id(conn)
+            seg_name = f"base-{seg_id:06d}.parquet"
+            seg_path = token_cache.segments_dir_path(CACHE_DIR) / seg_name
+            cols = token_cache.select_priced_columns_sql()
+            with timer.span("write parquet cache", seg_path.as_posix()):
+                row_count = token_cache.write_segment_parquet(
+                    db, f"SELECT {cols} FROM tokens", seg_path, sort=True
+                )
+            token_cache.populate_derived_metadata(db, conn, table="tokens")
+            db.execute("DROP TABLE tokens")
+
+            with timer.span("write cache manifest", token_cache.cache_db_path(CACHE_DIR).as_posix()):
+                conn.execute("DELETE FROM file_tombstones")
+                conn.execute("DELETE FROM message_tombstones")
+                conn.execute("DELETE FROM session_tombstones")
+                conn.execute("DELETE FROM segments")
+                conn.execute(
+                    "INSERT INTO segments (id, filename, row_count, is_base) VALUES (?, ?, ?, 1)",
+                    (seg_id, seg_name, row_count),
+                )
+                # Keep missing known files, update present readable files.
+                non_aop_upserts = []
+                aop_upserts = []
+                for path, snap in files.items():
+                    if path in unread:
+                        continue
+                    if snap.tool == AOP_RESULT_TOOL:
+                        d, name = _split_aop_path(path)
+                        try:
+                            ino = os.stat(path).st_ino
+                        except OSError:
+                            ino = 0
+                        aop_upserts.append((d, name, snap.mtime_ns, snap.size, ino, 0))
+                    else:
+                        non_aop_upserts.append((path, snap.tool, snap.mtime_ns, snap.size, 0))
+                if non_aop_upserts:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO source_files (path, tool, mtime_ns, size, missing) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        non_aop_upserts,
+                    )
+                if aop_upserts:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO aop_files (dir, name, mtime_ns, size, inode, missing) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        aop_upserts,
+                    )
+                # Mark vanished files as missing (preserving their metadata).
+                vanished_non_aop = [p for p in prev_non_aop if p not in files]
+                if vanished_non_aop:
+                    conn.executemany(
+                        "UPDATE source_files SET missing = 1 WHERE path = ?",
+                        ((p,) for p in vanished_non_aop),
+                    )
+                vanished_aop = [
+                    (prev_aop[p][0], prev_aop[p][1]) for p in prev_aop if p not in files
+                ]
+                if vanished_aop:
+                    conn.executemany(
+                        "UPDATE aop_files SET missing = 1 WHERE dir = ? AND name = ?",
+                        vanished_aop,
+                    )
+                # Update dir_stamps for AOP archive dirs.
+                conn.execute("DELETE FROM dir_stamps")
+                for tool, root, _ in _iter_source_trees():
+                    if tool == AOP_RESULT_TOOL:
+                        try:
+                            st = os.stat(root)
+                            conn.execute(
+                                "INSERT OR REPLACE INTO dir_stamps (dir, mtime_ns, size) "
+                                "VALUES (?, ?, ?)",
+                                (root.as_posix().rstrip("/"), st.st_mtime_ns, st.st_size),
+                            )
+                        except OSError:
+                            pass
+                positions = _positions_after_full_read(files)
+                _write_positions_to_db(conn, positions, replace_all=True)
+                token_cache.set_meta(conn, {
+                    "cache_format": str(token_cache.CACHE_FORMAT_VERSION),
+                    "schema_version": str(CACHE_SCHEMA_VERSION),
+                    "pricing_basis": cache_pricing_key(),
+                })
+                conn.commit()
+                token_cache.cleanup_unreferenced_segments(CACHE_DIR, conn)
+
+            _expose_cache_views(db, conn)
+            note = (f"{newly_missing_count} files no longer on disk, their rows kept"
+                    if newly_missing_count else "")
+            full_detail = f"{detail}, {note}" if (detail and note) else (detail or note)
+            detail_part = f"{full_detail}; " if full_detail else ""
+            print(
+                f"  rebuilt cache: {detail_part}{row_count} rows → {token_cache.cache_db_path(CACHE_DIR)}",
+                file=sys.stderr,
+            )
+
+        if refresh:
+            timer.note("cache refresh forced by --refresh")
+            full_rebuild("--refresh")
+            return
+
+        if not cache_valid:
+            if not schema_ok and "schema_version" in meta_map:
+                timer.note(
+                    f"cache metadata version {meta_map['schema_version']} != {CACHE_SCHEMA_VERSION}; rebuilding"
+                )
+            full_rebuild()
+            return
+
+        # Fast incremental path on valid cache.sqlite3!
+        cached_basis = meta_map.get("pricing_basis", "")
+        reprice = cached_basis != cache_pricing_key()
+        cached_workspaces = {
+            str(s): None if w is None else str(w)
+            for s, w in conn.execute("SELECT session, workspace_path FROM agy_workspaces")
+        }
+
+        monkeypatched_scan = scan_source_files is not _DEFAULT_SCAN_SOURCE_FILES
+        if monkeypatched_scan:
+            scanned, dir_count, scan_seconds = scan_source_files()
+            timer.record("scan source mtimes", scan_seconds,
+                         f"{len(scanned)} files in {dir_count} dirs")
+            non_aop_current = {p: s for p, s in scanned.items() if s.tool != AOP_RESULT_TOOL}
+            aop_scanned = {p: s for p, s in scanned.items() if s.tool == AOP_RESULT_TOOL}
+            cached_non_aop = {
+                str(p): (SourceSnapshot(str(t), int(m), int(sz)), int(miss))
+                for p, t, m, sz, miss in conn.execute(
+                    "SELECT path, tool, mtime_ns, size, missing FROM source_files"
+                )
+            }
+            cached_aop = {
+                f"{str(d).rstrip('/')}/{n}": (SourceSnapshot(AOP_RESULT_TOOL, int(m), int(sz)), int(miss))
+                for d, n, m, sz, miss in conn.execute(
+                    "SELECT dir, name, mtime_ns, size, missing FROM aop_files"
+                )
+            }
+            aop_changed: dict[str, tuple[SourceSnapshot, int]] = {}
+            for p, snap in aop_scanned.items():
+                prev = cached_aop.get(p)
+                if prev is None or prev[0] != snap:
+                    try:
+                        ino = os.stat(p).st_ino
+                    except OSError:
+                        ino = 0
+                    aop_changed[p] = (snap, ino)
+            non_aop_newly_missing = [
+                p for p, (_, miss) in cached_non_aop.items() if not miss and p not in non_aop_current
+            ]
+            aop_newly_missing = [
+                p for p, (_, miss) in cached_aop.items() if not miss and p not in aop_scanned
+            ]
+            updated_dir_stamps: dict[str, tuple[int, int]] = {}
+            total_file_count = len(scanned)
+        else:
+            (
+                non_aop_current,
+                aop_changed,
+                aop_newly_missing,
+                non_aop_newly_missing,
+                updated_dir_stamps,
+                total_file_count,
+                dir_count,
+                scan_seconds,
+            ) = _scan_sources_incremental(conn)
+            timer.record("scan source mtimes", scan_seconds,
+                         f"{total_file_count} files in {dir_count} dirs")
+            cached_non_aop = {
+                str(p): (SourceSnapshot(str(t), int(m), int(sz)), int(miss))
+                for p, t, m, sz, miss in conn.execute(
+                    "SELECT path, tool, mtime_ns, size, missing FROM source_files"
+                )
+            }
+
+        with timer.span("read Antigravity metadata"):
+            agy_paths = _agy_metadata_paths()
+            agy_workspaces = token_cache.refresh_agy_workspaces(conn, agy_paths, write=True)
+
+        changed_files: dict[str, SourceSnapshot] = {}
+        for p, snap in non_aop_current.items():
+            prev = cached_non_aop.get(p)
+            if prev is None or prev[0] != snap:
+                changed_files[p] = snap
+            elif prev[1] == 1:
+                conn.execute("UPDATE source_files SET missing = 0 WHERE path = ?", (p,))
+
+        for p, (snap, _) in aop_changed.items():
+            changed_files[p] = snap
+
+        # Antigravity transcripts whose workspace changed in metadata must be re-read.
+        if agy_workspaces != cached_workspaces:
+            for p in _agy_transcripts_to_reread(non_aop_current, cached_workspaces, agy_workspaces):
+                if p in non_aop_current:
+                    changed_files[p] = non_aop_current[p]
+
+        newly_missing_count = len(non_aop_newly_missing) + len(aop_newly_missing)
+
+        if not changed_files:
+            if reprice:
+                if non_aop_newly_missing:
+                    conn.executemany(
+                        "UPDATE source_files SET missing = 1 WHERE path = ?",
+                        ((p,) for p in non_aop_newly_missing),
+                    )
+                if aop_newly_missing:
+                    conn.executemany(
+                        "UPDATE aop_files SET missing = 1 WHERE dir = ? AND name = ?",
+                        (_split_aop_path(p) for p in aop_newly_missing),
+                    )
+                if updated_dir_stamps:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO dir_stamps (dir, mtime_ns, size) VALUES (?, ?, ?)",
+                        ((d, m, sz) for d, (m, sz) in updated_dir_stamps.items()),
+                    )
+                conn.commit()
+                row_count = _compact_cache(db, conn, timer, reprice=True)
+                _expose_cache_views(db, conn)
+                note = (f"{newly_missing_count} files no longer on disk, their rows kept"
+                        if newly_missing_count else "")
+                detail = f"{pricing_basis()}, {note}" if note else pricing_basis()
+                print(
+                    f"  repriced cache: {detail}; {row_count} rows → {token_cache.cache_db_path(CACHE_DIR)}",
+                    file=sys.stderr,
+                )
+                return
+            if updated_dir_stamps and not aop_newly_missing:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dir_stamps (dir, mtime_ns, size) VALUES (?, ?, ?)",
+                    ((d, m, sz) for d, (m, sz) in updated_dir_stamps.items()),
+                )
+                conn.commit()
+            _expose_cache_views(db, conn)
+            print("  (cached)", file=sys.stderr)
+            timer.note(f"cache hit: {total_file_count} source files unchanged")
+            return
+
+        # A changed, already-cached AOP result may no longer shadow its session's native
+        # logs, so re-read those native logs whole.
+        replaced_aop_paths: list[str] = []
+        for p in aop_changed:
+            d, name = _split_aop_path(p)
+            if conn.execute(
+                "SELECT 1 FROM aop_files WHERE dir = ? AND name = ?", (d, name)
+            ).fetchone():
+                replaced_aop_paths.append(p)
+        shadowed: list[str] = []
+        if replaced_aop_paths:
+            fake_cached = {p: aop_changed[p][0] for p in replaced_aop_paths}
+            shadowed = _native_logs_of_aop_sessions(
+                {**non_aop_current, **fake_cached}, fake_cached, replaced_aop_paths
+            )
+            if shadowed:
+                timer.note(
+                    f"AOP results changed; reading {len(shadowed)} native logs of their "
+                    "sessions again"
+                )
+                conn.executemany(
+                    "DELETE FROM read_positions WHERE path = ?", ((p,) for p in shadowed)
+                )
+                for p in shadowed:
+                    if p in non_aop_current:
+                        changed_files[p] = non_aop_current[p]
+
+        unread = _unmigrated_aop_results(db, changed_files)
+        for p in unread:
+            changed_files.pop(p, None)
+
+        existing_seg_ids = [seg.id for seg in token_cache.active_segments(conn)]
+        timer.note(
+            f"incremental update: {len(changed_files)} changed, "
+            f"{newly_missing_count} newly missing and kept"
+        )
+
+        # Stage append-only logs and prepare drop_paths.
+        logs = {
+            p: snap for p, snap in changed_files.items()
+            if snap.tool in APPEND_ONLY_TOOLS and not p.endswith(".zst")
+        }
+        others = {
+            p: snap for p, snap in changed_files.items()
+            if p not in logs and os.path.exists(p)
+        }
+        positions = _load_positions_from_db(conn, logs.keys())
+        updated_positions: dict[str, ReadPosition] = {}
+        removed_positions: list[str] = []
+
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR, prefix="new-lines-") as copies:
+            staged: dict[str, SourceSnapshot] = {}
+            real_paths: dict[str, str] = {}
+            from_start: list[str] = []
+            with timer.span("copy new log lines", f"{len(logs)} logs"):
+                for index, (path, snapshot) in enumerate(sorted(logs.items())):
+                    mirror = Path(copies, str(index), path.lstrip("/").replace(":", ""))
+                    try:
+                        pos, whole = _stage_log(path, snapshot.tool, positions.get(path), mirror)
+                    except OSError:
+                        removed_positions.append(path)
+                        continue
+                    updated_positions[path] = pos
+                    if whole:
+                        from_start.append(path)
+                    if mirror.stat().st_size:
+                        staged[mirror.as_posix()] = snapshot
+                        real_paths[mirror.as_posix()] = path
+
+            previously_cached = set(cached_non_aop) | set(replaced_aop_paths)
+            drop_paths = [p for p in (*others, *from_start) if p in previously_cached]
+            if drop_paths:
+                with timer.span("drop changed rows", f"{len(drop_paths)} files"):
+                    if existing_seg_ids:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO file_tombstones (segment_id, source_file) "
+                            "VALUES (?, ?)",
+                            ((sid, p) for sid in existing_seg_ids for p in drop_paths),
+                        )
+
+            token_cache.expose_tokens_view(db, conn, CACHE_DIR, "_existing_tokens")
+            db.execute(f"CREATE OR REPLACE TEMP TABLE new_tokens ({TOKEN_SCHEMA})")
+            token_cache.ensure_priced_columns(db, "new_tokens")
+            _append_source_files(
+                db,
+                {**others, **staged},
+                timer,
+                real_paths,
+                target_table="new_tokens",
+                agy_workspaces=agy_workspaces,
+                has_agy_metadata=bool(agy_paths),
+            )
+
+        needs_global = _apply_incremental_postprocessing(
+            db, conn, changed_files, existing_seg_ids, timer
+        )
+        with timer.span("price rows"):
+            price_tokens(db, all_rows=False, table="new_tokens")
+
+        new_count = int(db.execute("SELECT count(*) FROM new_tokens").fetchall()[0][0])
+        if new_count > 0:
+            seg_id = token_cache.next_segment_id(conn)
+            seg_name = f"delta-{seg_id:06d}.parquet"
+            seg_path = token_cache.segments_dir_path(CACHE_DIR) / seg_name
+            cols = token_cache.select_priced_columns_sql()
+            with timer.span("write delta segment", seg_path.as_posix()):
+                written = token_cache.write_segment_parquet(
+                    db, f"SELECT {cols} FROM new_tokens", seg_path, sort=False
+                )
+            conn.execute(
+                "INSERT INTO segments (id, filename, row_count, is_base) VALUES (?, ?, ?, 0)",
+                (seg_id, seg_name, written),
+            )
+        db.execute("DROP TABLE new_tokens")
+        db.execute("DROP VIEW _existing_tokens")
+
+        with timer.span("write cache manifest", token_cache.cache_db_path(CACHE_DIR).as_posix()):
+            non_aop_upserts = [
+                (p, snap.tool, snap.mtime_ns, snap.size, 0)
+                for p, snap in changed_files.items()
+                if snap.tool != AOP_RESULT_TOOL
+            ]
+            if non_aop_upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO source_files (path, tool, mtime_ns, size, missing) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    non_aop_upserts,
+                )
+            aop_upserts = [
+                (*_split_aop_path(p), snap.mtime_ns, snap.size, aop_changed[p][1], 0)
+                for p, snap in changed_files.items()
+                if snap.tool == AOP_RESULT_TOOL and p in aop_changed
+            ]
+            if aop_upserts:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO aop_files (dir, name, mtime_ns, size, inode, missing) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    aop_upserts,
+                )
+            if non_aop_newly_missing:
+                conn.executemany(
+                    "UPDATE source_files SET missing = 1 WHERE path = ?",
+                    ((p,) for p in non_aop_newly_missing),
+                )
+            if aop_newly_missing:
+                conn.executemany(
+                    "UPDATE aop_files SET missing = 1 WHERE dir = ? AND name = ?",
+                    (_split_aop_path(p) for p in aop_newly_missing),
+                )
+            if updated_dir_stamps:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dir_stamps (dir, mtime_ns, size) VALUES (?, ?, ?)",
+                    ((d, m, sz) for d, (m, sz) in updated_dir_stamps.items()),
+                )
+            if removed_positions:
+                conn.executemany(
+                    "DELETE FROM read_positions WHERE path = ?", ((p,) for p in removed_positions)
+                )
+            _write_positions_to_db(conn, updated_positions, replace_all=False)
+            conn.commit()
+
+        if reprice or needs_global or token_cache.needs_compaction(conn):
+            row_count = _compact_cache(db, conn, timer, reprice=reprice)
+            _expose_cache_views(db, conn)
+        else:
+            _expose_cache_views(db, conn)
+            if token_cache.total_tombstone_count(conn) == 0:
+                row_count = sum(seg.row_count for seg in token_cache.active_segments(conn))
+            else:
+                row_count = int(db.execute("SELECT count(*) FROM tokens").fetchall()[0][0])
+
+        note = (f"{newly_missing_count} files no longer on disk, their rows kept"
+                if newly_missing_count else "")
+        detail = f"{len(changed_files)} changed"
+        full_detail = f"{detail}, {note}" if note else detail
+        print(
+            f"  updated cache: {full_detail}; {row_count} rows → {token_cache.cache_db_path(CACHE_DIR)}",
+            file=sys.stderr,
+        )
+    finally:
+        conn.close()
 
 
 SESSION_COST_COLUMNS = (
@@ -3127,7 +4713,8 @@ def _emit_pace_report(args: argparse.Namespace, report: dict) -> int:
     if args.json:
         print(json.dumps(report, indent=2))
     elif report["buckets"]:
-        print_report(report, show_model_mix=args.model_mix)
+        print_report(report, show_model_mix=args.model_mix,
+                     show_session_mix=args.session_mix)
     elif report["sample_bucket_count"]:
         print(
             "No active complete pace lookbacks yet. "
@@ -3172,13 +4759,22 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
         refresh_prices()
     with timer.span("load tokens"):
         load_tokens(db, args.refresh, timer)
+    tokens_source = "_tokens_base"
     if args.prices == "current":
         # Reprice every request from today's price list; the on-disk cache keeps both. The
         # parts by token kind follow, scaled by the same ratio, so they still add up.
         scale = "current_api_cost_usd / nullif(api_cost_usd, 0)"
-        db.execute(f"""UPDATE tokens SET
-            {", ".join(f"api_{part}_usd = api_{part}_usd * {scale}" for part in (*COST_PARTS, *PROMPT_BOUNDS))},
-            api_cost_usd = current_api_cost_usd""")
+        replacements = ", ".join([
+            *(f"api_{part}_usd * {scale} AS api_{part}_usd"
+              for part in (*COST_PARTS, *PROMPT_BOUNDS)),
+            "current_api_cost_usd AS api_cost_usd",
+        ])
+        db.execute(
+            f"CREATE OR REPLACE TEMP VIEW _tokens_priced AS "
+            f"SELECT * REPLACE ({replacements}) FROM {tokens_source}"
+        )
+        tokens_source = "_tokens_priced"
+        db.execute(f"CREATE OR REPLACE TEMP VIEW tokens AS SELECT * FROM {tokens_source}")
     basis = f"{pricing_basis()}, {PRICE_BASES[args.prices]}"
 
     if args.command == "pace":
@@ -3188,7 +4784,8 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
             report = build_report(
                 quota_db, db, lookbacks, COST_PER_ROW,
                 include_inactive=args.all_buckets, pricing_basis=basis, since=args.since,
-                windows=args.window,
+                windows=args.window, include_session_mix=args.session_mix,
+                include_history=args.json,
             )
         return _emit_pace_report(args, report)
 
@@ -3248,15 +4845,21 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
         print("No data found.")
         return 1
 
-    # Apply tool filter by narrowing the table
+    # Apply tool filter by narrowing the view without copying rows into RAM.
     if args.tool != "all":
         tool_name = SOURCES[args.tool][0]
         with timer.span("filter tool", tool_name):
-            db.execute(f"CREATE OR REPLACE VIEW tokens_all AS SELECT * FROM tokens")
+            db.execute(f"CREATE OR REPLACE TEMP VIEW tokens_all AS SELECT * FROM {tokens_source}")
             if args.tool == "aop":
-                db.execute("DELETE FROM tokens WHERE source_kind != 'aop'")
+                predicate = "source_kind = 'aop'"
             else:
-                db.execute(f"DELETE FROM tokens WHERE tool != {_sql_literal(tool_name)}")
+                predicate = f"tool = {_sql_literal(tool_name)}"
+            db.execute(
+                f"CREATE OR REPLACE TEMP VIEW _tokens_tool AS "
+                f"SELECT * FROM {tokens_source} WHERE {predicate}"
+            )
+            tokens_source = "_tokens_tool"
+            db.execute(f"CREATE OR REPLACE TEMP VIEW tokens AS SELECT * FROM {tokens_source}")
 
     if args.command in ("diagnose", "cache", "throughput"):
         from clanker_analytics.diagnose import (
@@ -3294,9 +4897,15 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
             if m:
                 n, unit = int(m.group(1)), m.group(2)
                 interval = {'h': 'HOUR', 'd': 'DAY', 'w': 'WEEK'}[unit]
-                db.execute(f"DELETE FROM tokens WHERE date < (current_date - INTERVAL {n} {interval})::DATE::VARCHAR")
+                predicate = f"date >= (current_date - INTERVAL {n} {interval})::DATE::VARCHAR"
             else:
-                db.execute(f"DELETE FROM tokens WHERE date < '{args.since}'")
+                predicate = f"date >= '{args.since}'"
+            db.execute(
+                f"CREATE OR REPLACE TEMP VIEW _tokens_since AS "
+                f"SELECT * FROM {tokens_source} WHERE {predicate}"
+            )
+            tokens_source = "_tokens_since"
+            db.execute(f"CREATE OR REPLACE TEMP VIEW tokens AS SELECT * FROM {tokens_source}")
 
     if args.command == "sql":
         with timer.span("run custom sql"):
@@ -3491,6 +5100,8 @@ def main(argv: list[str] | None = None):
     pace.add_argument("--all-buckets", action="store_true",
                       help="Include quota buckets with no activity in the periods")
     pace.add_argument("--model-mix", action="store_true", help="Include the model mix")
+    pace.add_argument("--session-mix", action="store_true",
+                      help="Include the project, session, and model mix")
     pace.add_argument("--since", type=date_time, metavar="TIME",
                       help="Add a pace lookback starting at this date or ISO date-time; "
                            "a time without an offset is local time")

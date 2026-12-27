@@ -33,7 +33,9 @@ SUBSCRIPTION_USAGE = "coalesce(billing, '') != 'credits'"
 
 
 def ensure_billing_column(db: Any) -> None:
-    db.execute("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS billing VARCHAR")
+    columns = {row[0] for row in db.execute("DESCRIBE tokens").fetchall()}
+    if "billing" not in columns:
+        db.execute("ALTER TABLE tokens ADD COLUMN billing VARCHAR")
 
 
 # Tools on Google plans, whose tier ids name different plans.
@@ -552,6 +554,17 @@ def latest_samples(connection: sqlite3.Connection,
     return [_sample_dict(row) for row in rows]
 
 
+def _fixed_window_floor(current: dict[str, Any]) -> str | None:
+    """Lower bound on effective_at for samples belonging to current's fixed window."""
+    if not current.get("resets_at") or not current.get("window_seconds"):
+        return None
+    reset = _parse_time(current["resets_at"])
+    if reset is None:
+        return None
+    # One-day safety margin covers any small reset-time jitter.
+    return _time_text(reset - timedelta(seconds=current["window_seconds"] + 86400))
+
+
 def manual_reset_start(connection: sqlite3.Connection, current: dict[str, Any]) -> datetime | None:
     """When the current fixed window was last emptied without moving its reset time.
 
@@ -561,15 +574,20 @@ def manual_reset_start(connection: sqlite3.Connection, current: dict[str, Any]) 
     """
     if not current["resets_at"]:
         return None
+    floor = _fixed_window_floor(current)
     rows = connection.execute("""
         SELECT effective_at, used_pct FROM quota_samples
         WHERE provider = ? AND account_key = ? AND bucket_id = ?
-          AND scope_type = ? AND scope_id = ? AND effective_at <= ?
+          AND scope_type = ? AND scope_id = ?
+          AND (? IS NULL OR effective_at >= ?)
+          AND effective_at <= ?
           AND abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
         ORDER BY effective_at, id
     """, (
         current["provider"], current["account_key"], current["bucket_id"],
-        current["scope_type"], current["scope_id"], current["effective_at"],
+        current["scope_type"], current["scope_id"],
+        floor, floor,
+        current["effective_at"],
         current["resets_at"],
     )).fetchall()
     start = None
@@ -621,10 +639,12 @@ def oldest_segment_sample(connection: sqlite3.Connection,
         else None
     )
     segment_start_text = _time_text(segment_start) if segment_start else None
+    floor = _fixed_window_floor(current) if segment_reset else None
     row = connection.execute("""
         SELECT * FROM quota_samples
         WHERE provider = ? AND account_key = ? AND bucket_id = ?
           AND scope_type = ? AND scope_id = ?
+          AND (? IS NULL OR effective_at >= ?)
           AND (
             ? IS NULL
             OR abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
@@ -635,7 +655,9 @@ def oldest_segment_sample(connection: sqlite3.Connection,
         LIMIT 1
     """, (
         current["provider"], current["account_key"], current["bucket_id"],
-        current["scope_type"], current["scope_id"], segment_reset, segment_reset,
+        current["scope_type"], current["scope_id"],
+        floor, floor,
+        segment_reset, segment_reset,
         segment_start_text, segment_start_text, current["id"],
     )).fetchone()
     return _sample_dict(row) if row else None
@@ -713,22 +735,54 @@ def window_pace(connection: sqlite3.Connection, current: dict[str, Any],
 def last_used(connection: sqlite3.Connection,
               providers: Iterable[str] | None = None) -> dict[tuple[str, str], str]:
     """When each account's quota last rose, in any of its windows."""
-    filter_sql = ""
-    parameters: list[Any] = []
     if providers is not None:
-        listed = list(providers)
-        filter_sql = "WHERE provider IN (" + ", ".join("?" for _ in listed) + ")"
-        parameters = listed
-    return {(provider, account): when for provider, account, when in connection.execute(f"""
-        SELECT provider, account_key, max(effective_at) FROM (
-            SELECT provider, account_key, effective_at, used_pct, lag(used_pct) OVER (
-                PARTITION BY provider, account_key, bucket_id, scope_type, scope_id
-                ORDER BY effective_at, id) AS previous
+        listed = sorted(set(providers))
+        if not listed:
+            return {}
+        placeholders = ", ".join("?" for _ in listed)
+        series = connection.execute(f"""
+            SELECT DISTINCT provider, account_key, bucket_id, scope_type, scope_id
             FROM quota_samples
-            {filter_sql})
-        WHERE used_pct > previous
-        GROUP BY 1, 2
-    """, parameters)}
+            WHERE provider IN ({placeholders})
+        """, listed).fetchall()
+    else:
+        series = connection.execute("""
+            SELECT DISTINCT provider, account_key, bucket_id, scope_type, scope_id
+            FROM quota_samples
+        """).fetchall()
+
+    # Scan each series backwards using quota_samples_lookup and stop at its latest rise.
+    latest: dict[tuple[str, str], str] = {}
+    for provider, account, bucket_id, scope_type, scope_id in series:
+        cur = connection.execute("""
+            SELECT effective_at, used_pct FROM quota_samples
+            WHERE provider = ? AND account_key = ? AND bucket_id = ?
+              AND scope_type = ? AND scope_id = ?
+            ORDER BY effective_at DESC, id DESC
+        """, (provider, account, bucket_id, scope_type, scope_id))
+        later_at = None
+        later_used = None
+        key = (provider, account)
+        best = latest.get(key, "")
+        while True:
+            batch = cur.fetchmany(256)
+            if not batch:
+                break
+            found = False
+            for eff_at, used_pct in batch:
+                if later_at is not None and later_used > used_pct:
+                    if later_at > best:
+                        latest[key] = later_at
+                    found = True
+                    break
+                if best and eff_at <= best:
+                    found = True
+                    break
+                later_at, later_used = eff_at, used_pct
+            if found:
+                break
+        cur.close()
+    return latest
 
 
 def _model_patterns(bucket: dict[str, Any]) -> list[str]:
@@ -743,15 +797,59 @@ def _model_patterns(bucket: dict[str, Any]) -> list[str]:
     return [f"%{normalized}%"]
 
 
-def _token_window(db: Any, tool: str, start: datetime, end: datetime,
-                  cost_expression: str, model_patterns: list[str] | None = None) -> dict[str, Any]:
-    patterns = model_patterns or []
+def _date_bounds_clause(columns: set[str], start: datetime, end: datetime) -> tuple[str, list[Any]]:
+    """Date range predicate for Parquet zonemap pruning alongside the exact TIMESTAMPTZ check."""
+    if "date" not in columns:
+        return "", []
+    start_day = (start.astimezone(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+    end_day = (end.astimezone(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    return " AND date >= ? AND date <= ?", [start_day, end_day]
+
+
+def _session_mix(db: Any, tool: str, start: datetime, end: datetime,
+                 cost_expression: str, model_patterns: list[str]) -> list[dict[str, Any]]:
+    """Group usage in the window by project, session, and model when the token schema has them."""
+    columns = {row[0] for row in db.execute("DESCRIBE tokens").fetchall()}
+    if not {"project", "session"} <= columns:
+        return []
+    date_clause, date_params = _date_bounds_clause(columns, start, end)
     model_clause = ""
-    parameters: list[Any] = [tool, start, end]
+    parameters: list[Any] = [tool, *date_params, start, end]
+    if model_patterns:
+        model_clause = " AND (" + " OR ".join("lower(model) LIKE ?" for _ in model_patterns) + ")"
+        parameters.extend(model_patterns)
+    rows = db.execute(f"""
+        SELECT
+            coalesce(nullif(project, ''), 'unknown') as project,
+            coalesce(nullif(session, ''), 'unknown') as session,
+            coalesce(nullif(model, ''), 'unknown') as model,
+            coalesce(nullif(rate_mode, ''), 'default') as rate_mode,
+            sum(total_tokens)::BIGINT as tokens,
+            sum({cost_expression})::DOUBLE as api_cost_usd
+        FROM tokens
+        WHERE tool = ? AND {SUBSCRIPTION_USAGE}{date_clause}
+          AND try_cast(timestamp AS TIMESTAMPTZ) > ?
+          AND try_cast(timestamp AS TIMESTAMPTZ) <= ?
+          {model_clause}
+        GROUP BY project, session, model, rate_mode
+        ORDER BY api_cost_usd DESC NULLS LAST, tokens DESC
+    """, parameters).fetchall()
+    columns = [item[0] for item in db.description]
+    return [dict(zip(columns, row)) for row in rows]
+
+
+def _token_window(db: Any, tool: str, start: datetime, end: datetime,
+                  cost_expression: str, model_patterns: list[str] | None = None,
+                  include_session_mix: bool = False) -> dict[str, Any]:
+    patterns = model_patterns or []
+    ensure_billing_column(db)
+    token_columns = {row[0] for row in db.execute("DESCRIBE tokens").fetchall()}
+    date_clause, date_params = _date_bounds_clause(token_columns, start, end)
+    model_clause = ""
+    parameters: list[Any] = [tool, *date_params, start, end]
     if patterns:
         model_clause = " AND (" + " OR ".join("lower(model) LIKE ?" for _ in patterns) + ")"
         parameters.extend(patterns)
-    ensure_billing_column(db)
     rows = db.execute(f"""
         SELECT
             coalesce(nullif(model, ''), 'unknown') as model,
@@ -759,7 +857,7 @@ def _token_window(db: Any, tool: str, start: datetime, end: datetime,
             sum(total_tokens)::BIGINT as tokens,
             sum({cost_expression})::DOUBLE as api_cost_usd
         FROM tokens
-        WHERE tool = ? AND {SUBSCRIPTION_USAGE}
+        WHERE tool = ? AND {SUBSCRIPTION_USAGE}{date_clause}
           AND try_cast(timestamp AS TIMESTAMPTZ) > ?
           AND try_cast(timestamp AS TIMESTAMPTZ) <= ?
           {model_clause}
@@ -772,6 +870,8 @@ def _token_window(db: Any, tool: str, start: datetime, end: datetime,
         "total_tokens": sum(item["tokens"] or 0 for item in mixes),
         "api_cost_usd": sum(item["api_cost_usd"] or 0.0 for item in mixes),
         "model_mix": mixes,
+        "session_mix": (_session_mix(db, tool, start, end, cost_expression, patterns)
+                        if include_session_mix else []),
         "pricing_status": (
             "standard" if all(item["rate_mode"] == "default" for item in mixes)
             else "unsupported_rate_mode"
@@ -962,7 +1062,9 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
                  pricing_basis: str = "", since: datetime | None = None,
                  quota_only: bool = False,
                  windows: Iterable[str] | None = None,
-                 read_only: bool = False) -> dict[str, Any]:
+                 read_only: bool = False,
+                 include_session_mix: bool = False,
+                 include_history: bool = True) -> dict[str, Any]:
     window_keys = tuple(
         (parts[0], parts[1]) for value in windows or ()
         if len(parts := value.split(":", 1)) == 2
@@ -971,12 +1073,17 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
     if not read_only and (not window_keys or "anthropic" in providers):
         assign_claude_accounts(connection)
     # Quota history needs the cache's quota columns; a table without them has no history.
-    if quota_only:
+    if quota_only or not include_history:
         history = []
     else:
         columns = {row[0] for row in token_db.execute("DESCRIBE tokens").fetchall()}
-        history = (build_quota_history(token_db, cost_expression, pricing_basis, connection)["periods"]
-                   if {"source_kind", "quota_used_pct", "pricing"} <= columns else [])
+        history = (
+            build_quota_history(
+                token_db, cost_expression, pricing_basis, connection,
+                providers=providers or None,
+            )["periods"]
+            if {"source_kind", "quota_used_pct", "pricing"} <= columns else []
+        )
     report_time = datetime.now(timezone.utc)
     priced: list[dict[str, Any]] = []
     requested = sorted(set(lookbacks))
@@ -1091,7 +1198,8 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             elapsed_hours = (now - past_time).total_seconds() / 3600
             delta = current["used_pct"] - past["used_pct"]
             local = (
-                _token_window(token_db, tool, past_time, now, cost_expression, model_patterns)
+                _token_window(token_db, tool, past_time, now, cost_expression, model_patterns,
+                              include_session_mix)
                 if not quota_only and tool else None
             )
             actual_seconds = int((now - past_time).total_seconds())
@@ -1181,6 +1289,7 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
                     local["total_tokens"] / elapsed_hours if local else None
                 ),
                 "model_mix": local["model_mix"] if local else [],
+                "session_mix": local["session_mix"] if local else [],
                 "quality": quality,
             })
 
@@ -1238,7 +1347,8 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
             hidden_bucket_count += 1
             if not completed:
                 collecting_bucket_count += 1
-    _derive_missing_prices(connection, priced)
+    if include_history:
+        _derive_missing_prices(connection, priced)
     return {
         "schema_version": 1,
         "generated_at": _time_text(datetime.now(timezone.utc)),
@@ -1271,53 +1381,162 @@ QUOTA_OBSERVATION_COLUMNS = """
 """
 
 
-def _recorder_observations(connection: sqlite3.Connection) -> list[tuple]:
-    placeholders = ", ".join("?" for _ in HISTORY_RECORDER_PROVIDERS)
+def _sqlite_file_path(connection: sqlite3.Connection) -> str | None:
+    try:
+        for _, name, file_path in connection.execute("PRAGMA database_list").fetchall():
+            if name == "main" and file_path and os.path.exists(file_path):
+                return str(file_path)
+    except sqlite3.Error:
+        pass
+    return None
+
+
+def _recorder_observations(connection: sqlite3.Connection,
+                           providers: Iterable[str] | None = None) -> list[tuple]:
+    selected = (
+        tuple(p for p in HISTORY_RECORDER_PROVIDERS if p in set(providers))
+        if providers is not None else HISTORY_RECORDER_PROVIDERS
+    )
+    if not selected:
+        return []
+    placeholders = ", ".join("?" for _ in selected)
     rows = connection.execute(f"""
-        SELECT * FROM quota_samples
+        SELECT provider, account_key, bucket_id, scope_type, scope_id,
+               window_seconds, resets_at, effective_at, used_pct, plan
+        FROM quota_samples
         WHERE provider IN ({placeholders})
           AND window_kind = 'fixed'
           AND resets_at IS NOT NULL
           AND window_seconds IS NOT NULL
         ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at, id
-    """, HISTORY_RECORDER_PROVIDERS).fetchall()
+    """, selected).fetchall()
     observations = []
-    previous = {}
-    for row in rows:
-        sample = _sample_dict(row)
-        reset = _parse_time(sample["resets_at"])
-        observed = _parse_time(sample["effective_at"])
+    previous: dict[tuple, tuple[float, datetime]] = {}
+    patterns_cache: dict[tuple[str, str], list[str]] = {}
+    for (provider, account_key, bucket_id, scope_type, scope_id,
+         window_seconds, resets_at, effective_at, used_pct, plan) in rows:
+        reset = _parse_time(resets_at)
+        observed = _parse_time(effective_at)
         if reset is None or observed is None:
             continue
-        key = (sample["provider"], sample["account_key"], sample["bucket_id"],
-               sample["scope_type"], sample["scope_id"])
-        include = sample["used_pct"] > 0
+        key = (provider, account_key, bucket_id, scope_type, scope_id)
+        include = used_pct > 0
         prior = previous.get(key)
-        if (not include and prior and prior["reset"]
-                and abs((reset - prior["reset"]).total_seconds()) <= 60
-                and sample["used_pct"] <= prior["used"] - MANUAL_RESET_DROP):
+        if (not include and prior is not None
+                and abs((reset - prior[1]).total_seconds()) <= 60
+                and used_pct <= prior[0] - MANUAL_RESET_DROP):
             # A zero is the reading that proves a manual reset; other zero readings are
             # only an unused window or its unchanged initial state.
             include = True
-        previous[key] = {"used": sample["used_pct"], "reset": reset}
+        previous[key] = (used_pct, reset)
         if not include:
             continue
-        limit_id = sample["bucket_id"]
-        if sample["account_key"] != "default":
-            limit_id = f"{sample['account_key']}:{limit_id}"
+        limit_id = bucket_id if account_key == "default" else f"{account_key}:{bucket_id}"
+        pkey = (scope_type, scope_id or "")
+        patterns = patterns_cache.get(pkey)
+        if patterns is None:
+            patterns = _model_patterns({"scope_type": scope_type, "scope_id": scope_id})
+            patterns_cache[pkey] = patterns
         observations.append((
             True,
-            PROVIDER_TO_TOOL[sample["provider"]],
+            PROVIDER_TO_TOOL[provider],
             limit_id,
-            sample["window_seconds"] // 60,
+            window_seconds // 60,
             int(reset.timestamp()),
             observed,
-            sample["used_pct"],
-            _model_patterns(sample),
-            sample["account_key"],
-            sample["plan"],
+            used_pct,
+            patterns,
+            account_key,
+            recorded_plan(provider, plan),
         ))
     return observations
+
+
+def _load_recorder_observations_duckdb(
+    token_db: Any,
+    connection: sqlite3.Connection,
+    providers: Iterable[str] | None = None,
+) -> bool:
+    """Populate `quota_observations` directly from a file-backed SQLite quota DB using
+    DuckDB's sqlite scanner, avoiding a 400k-row Python loop. Returns True on success."""
+    db_file = _sqlite_file_path(connection)
+    if not db_file:
+        return False
+    selected = (
+        tuple(p for p in HISTORY_RECORDER_PROVIDERS if p in set(providers))
+        if providers is not None else HISTORY_RECORDER_PROVIDERS
+    )
+    if not selected:
+        return True
+    escaped = db_file.replace("'", "''")
+    try:
+        token_db.execute(f"ATTACH '{escaped}' AS _clanker_qdb (TYPE SQLITE, READ_ONLY)")
+    except Exception:
+        return False
+    try:
+        prov_lits = ", ".join(f"'{p}'" for p in selected)
+        tool_cases = " ".join(
+            f"WHEN '{p}' THEN '{PROVIDER_TO_TOOL[p]}'" for p in selected
+        )
+        token_db.execute(f"""
+            INSERT INTO quota_observations
+            WITH ordered AS (
+                SELECT
+                    provider, account_key, bucket_id, scope_type, scope_id,
+                    window_seconds, used_pct, plan,
+                    try_cast(resets_at AS TIMESTAMPTZ) AS reset_ts,
+                    try_cast(effective_at AS TIMESTAMPTZ) AS obs_ts,
+                    lag(used_pct) OVER w AS prev_used,
+                    lag(try_cast(resets_at AS TIMESTAMPTZ)) OVER w AS prev_reset
+                FROM _clanker_qdb.quota_samples
+                WHERE provider IN ({prov_lits})
+                  AND window_kind = 'fixed'
+                  AND resets_at IS NOT NULL
+                  AND window_seconds IS NOT NULL
+                WINDOW w AS (
+                    PARTITION BY provider, account_key, bucket_id, scope_type, scope_id
+                    ORDER BY effective_at, id
+                )
+            )
+            SELECT
+                true,
+                CASE provider {tool_cases} END,
+                CASE WHEN account_key = 'default' THEN bucket_id
+                     ELSE account_key || ':' || bucket_id END,
+                (window_seconds // 60)::INTEGER,
+                cast(floor(epoch(reset_ts)) AS BIGINT),
+                obs_ts,
+                used_pct,
+                CASE
+                    WHEN scope_type = 'account' OR coalesce(scope_id, '') = '' THEN []::VARCHAR[]
+                    WHEN regexp_replace(lower(scope_id), ' models$', '') = 'gemini'
+                        THEN ['%gemini%']
+                    WHEN regexp_replace(lower(scope_id), ' models$', '') = 'claude and gpt'
+                        THEN ['%claude%', '%gpt%']
+                    ELSE ['%' || trim(regexp_replace(
+                        regexp_replace(lower(scope_id), ' models$', ''),
+                        '[^a-z0-9]+', '-', 'g'), '-') || '%']
+                END,
+                account_key,
+                CASE WHEN provider = 'antigravity' AND plan = 'ultra'
+                     THEN 'ultra_200' ELSE plan END
+            FROM ordered
+            WHERE reset_ts IS NOT NULL AND obs_ts IS NOT NULL
+              AND (
+                  used_pct > 0
+                  OR (prev_reset IS NOT NULL
+                      AND abs(epoch(reset_ts) - epoch(prev_reset)) <= 60
+                      AND used_pct <= prev_used - {MANUAL_RESET_DROP})
+              )
+        """)
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            token_db.execute("DETACH _clanker_qdb")
+        except Exception:
+            pass
 
 
 def _weekly_anchor(resets_at: str | None) -> int | None:
@@ -1334,6 +1553,10 @@ def assign_claude_accounts(connection: sqlite3.Connection) -> int:
     resets at the same time of week, since each account keeps its own reset time. Snapshots
     matching no labeled account stay "default". Returns the number of snapshots relabeled.
     """
+    if not connection.execute(
+        "SELECT 1 FROM quota_samples WHERE provider = 'anthropic' AND account_key = 'default' LIMIT 1"
+    ).fetchone():
+        return 0
     labeled: dict[int, str] = {}
     for account, resets_at in connection.execute("""
         SELECT account_key, resets_at FROM quota_samples
@@ -1368,7 +1591,8 @@ def _period_order(period: dict[str, Any]) -> tuple:
 
 
 def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
-                        quota_connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+                        quota_connection: sqlite3.Connection | None = None,
+                        providers: Iterable[str] | None = None) -> dict[str, Any]:
     """Audit every fixed quota period observed in local logs or recorded snapshots.
 
     Codex session logs and Zcode usage-limit errors embed quota observations in the token
@@ -1377,9 +1601,25 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
     token_db.execute(
         f"CREATE OR REPLACE TEMP TABLE quota_observations ({QUOTA_OBSERVATION_COLUMNS})"
     )
-    token_db.execute("ALTER TABLE tokens ADD COLUMN IF NOT EXISTS quota_plan VARCHAR")
+    token_columns = {row[0] for row in token_db.execute("DESCRIBE tokens").fetchall()}
+    if "quota_plan" not in token_columns:
+        token_db.execute("ALTER TABLE tokens ADD COLUMN quota_plan VARCHAR")
     ensure_billing_column(token_db)
-    token_db.execute("""
+
+    selected_providers = set(providers) if providers is not None else None
+    selected_tools = (
+        {PROVIDER_TO_TOOL[p] for p in selected_providers if p in PROVIDER_TO_TOOL}
+        if selected_providers is not None else None
+    )
+    tool_filter = ""
+    if selected_tools is not None:
+        if selected_tools:
+            lits = ", ".join("'" + t.replace("'", "''") + "'" for t in sorted(selected_tools))
+            tool_filter = f" AND tool IN ({lits})"
+        else:
+            tool_filter = " AND false"
+
+    token_db.execute(f"""
         INSERT INTO quota_observations
         SELECT
             false,
@@ -1397,14 +1637,20 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
           AND quota_used_pct IS NOT NULL
           AND quota_used_pct > 0
           AND quota_resets_at IS NOT NULL
-          AND quota_window_minutes IS NOT NULL
+          AND quota_window_minutes IS NOT NULL{tool_filter}
     """)
     if quota_connection is not None:
-        assign_claude_accounts(quota_connection)
-        recorded = _recorder_observations(quota_connection)
-        if recorded:
-            insert_rows(token_db, "quota_observations", recorded)
-    rows = token_db.execute(f"""
+        if selected_providers is None or "anthropic" in selected_providers:
+            assign_claude_accounts(quota_connection)
+        if not _load_recorder_observations_duckdb(token_db, quota_connection, selected_providers):
+            recorded = _recorder_observations(quota_connection, selected_providers)
+            if recorded:
+                insert_rows(token_db, "quota_observations", recorded)
+    # Materialize the ~hundreds of quota windows first, then use a pure two-sided range
+    # INNER JOIN (DuckDB IEJoin) before LEFT JOINing back to windows so periods with zero
+    # matching tokens still appear, avoiding a quadratic nested-loop join.
+    token_db.execute(f"""
+        CREATE OR REPLACE TEMP TABLE _quota_windows AS
         WITH canonical AS (
             SELECT *, round(resets_at / 300.0)::BIGINT * 300 as canonical_resets_at
             FROM quota_observations
@@ -1465,6 +1711,72 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             FROM observations o
         )
         SELECT
+            row_number() OVER () AS period_id,
+            *,
+            greatest(
+                to_timestamp(quota_resets_at) - quota_window_minutes * INTERVAL '1 minute',
+                coalesce(segment_start, '-infinity'::TIMESTAMPTZ),
+                coalesce(other_account_seen, '-infinity'::TIMESTAMPTZ)
+            ) AS win_start,
+            coalesce(full_at, observed_at) AS win_end
+        FROM active
+    """)
+    rows = token_db.execute(f"""
+        WITH period_bounds AS (
+            SELECT quota_tool, min(win_start) AS min_start, max(win_end) AS max_end
+            FROM _quota_windows
+            GROUP BY quota_tool
+        ), scoped_tokens AS (
+            SELECT
+                t.tool,
+                try_cast(t.timestamp AS TIMESTAMPTZ) AS ts,
+                t.model,
+                t.rate_mode,
+                t.source_kind,
+                t.pricing,
+                t.input_tokens,
+                t.output_tokens,
+                t.cache_write_tokens,
+                t.cache_read_tokens,
+                t.total_tokens,
+                {cost_expression} AS row_cost
+            FROM tokens t
+            JOIN period_bounds b ON t.tool = b.quota_tool
+            WHERE coalesce(t.billing, '') != 'credits'
+              AND try_cast(t.timestamp AS TIMESTAMPTZ) >= b.min_start
+              AND try_cast(t.timestamp AS TIMESTAMPTZ) <= b.max_end
+        ), matched AS (
+            SELECT
+                o.period_id,
+                coalesce(nullif(t.model, ''), 'unknown') as model,
+                coalesce(nullif(t.rate_mode, ''), 'default') as rate_mode,
+                coalesce(t.source_kind, 'native') as source_kind,
+                count(*) FILTER (WHERE t.pricing = 'unpriced' AND t.total_tokens > 0)
+                    as unpriced_rows,
+                count(*) FILTER (WHERE t.pricing = 'aop') as aop_priced_rows,
+                count(*) FILTER (WHERE t.pricing = 'estimated') as estimated_rows,
+                coalesce(sum(t.input_tokens), 0)::BIGINT as input_tokens,
+                coalesce(sum(t.output_tokens), 0)::BIGINT as output_tokens,
+                coalesce(sum(t.cache_write_tokens), 0)::BIGINT as cache_write_tokens,
+                coalesce(sum(t.cache_read_tokens), 0)::BIGINT as cache_read_tokens,
+                coalesce(sum(t.total_tokens), 0)::BIGINT as total_tokens,
+                coalesce(sum(t.row_cost), 0)::DOUBLE as api_cost_usd
+            FROM _quota_windows o
+            JOIN scoped_tokens t
+              ON t.tool = o.quota_tool
+             AND t.ts >= o.win_start
+             AND t.ts <= o.win_end
+            WHERE t.ts > coalesce(o.segment_start, '-infinity'::TIMESTAMPTZ)
+              AND t.ts > coalesce(o.other_account_seen, '-infinity'::TIMESTAMPTZ)
+              AND (len(o.model_patterns) = 0
+                   OR len(list_filter(o.model_patterns, lambda pattern: lower(t.model) LIKE pattern)) > 0)
+            GROUP BY
+                o.period_id,
+                coalesce(nullif(t.model, ''), 'unknown'),
+                coalesce(nullif(t.rate_mode, ''), 'default'),
+                coalesce(t.source_kind, 'native')
+        )
+        SELECT
             o.quota_tool,
             o.quota_resets_at,
             o.segment,
@@ -1478,44 +1790,24 @@ def build_quota_history(token_db: Any, cost_expression: str, pricing_basis: str,
             o.observation_count,
             o.account,
             o.plan,
-            coalesce(nullif(t.model, ''), 'unknown') as model,
-            coalesce(nullif(t.rate_mode, ''), 'default') as rate_mode,
-            coalesce(t.source_kind, 'native') as source_kind,
-            count(*) FILTER (WHERE t.pricing = 'unpriced' AND t.total_tokens > 0)
-                as unpriced_rows,
-            count(*) FILTER (WHERE t.pricing = 'aop') as aop_priced_rows,
-            count(*) FILTER (WHERE t.pricing = 'estimated') as estimated_rows,
-            coalesce(sum(t.input_tokens), 0)::BIGINT as input_tokens,
-            coalesce(sum(t.output_tokens), 0)::BIGINT as output_tokens,
-            coalesce(sum(t.cache_write_tokens), 0)::BIGINT as cache_write_tokens,
-            coalesce(sum(t.cache_read_tokens), 0)::BIGINT as cache_read_tokens,
-            coalesce(sum(t.total_tokens), 0)::BIGINT as total_tokens,
-            coalesce(sum({cost_expression}), 0)::DOUBLE as api_cost_usd
-        FROM active o
-        LEFT JOIN tokens t
-          ON t.tool = o.quota_tool
-         AND try_cast(t.timestamp AS TIMESTAMPTZ)
-             >= to_timestamp(o.quota_resets_at)
-                - o.quota_window_minutes * INTERVAL '1 minute'
-         AND try_cast(t.timestamp AS TIMESTAMPTZ)
-             > coalesce(o.segment_start, '-infinity'::TIMESTAMPTZ)
-         AND try_cast(t.timestamp AS TIMESTAMPTZ)
-             > coalesce(o.other_account_seen, '-infinity'::TIMESTAMPTZ)
-         AND try_cast(t.timestamp AS TIMESTAMPTZ) <= coalesce(o.full_at, o.observed_at)
-         AND coalesce(t.billing, '') != 'credits'
-         AND (len(o.model_patterns) = 0
-              OR len(list_filter(o.model_patterns, lambda pattern: lower(t.model) LIKE pattern)) > 0)
-        GROUP BY
-            o.quota_tool, o.quota_resets_at, o.segment, o.segment_start,
-            o.quota_window_minutes, o.quota_limit_id,
-            o.last_used_pct, o.max_used_pct, o.first_observed_at,
-            o.observed_at, o.observation_count, o.account, o.plan,
-            coalesce(nullif(t.model, ''), 'unknown'),
-            coalesce(nullif(t.rate_mode, ''), 'default'),
-            coalesce(t.source_kind, 'native')
+            coalesce(m.model, 'unknown') as model,
+            coalesce(m.rate_mode, 'default') as rate_mode,
+            coalesce(m.source_kind, 'native') as source_kind,
+            coalesce(m.unpriced_rows, 0)::BIGINT as unpriced_rows,
+            coalesce(m.aop_priced_rows, 0)::BIGINT as aop_priced_rows,
+            coalesce(m.estimated_rows, 0)::BIGINT as estimated_rows,
+            coalesce(m.input_tokens, 0)::BIGINT as input_tokens,
+            coalesce(m.output_tokens, 0)::BIGINT as output_tokens,
+            coalesce(m.cache_write_tokens, 0)::BIGINT as cache_write_tokens,
+            coalesce(m.cache_read_tokens, 0)::BIGINT as cache_read_tokens,
+            coalesce(m.total_tokens, 0)::BIGINT as total_tokens,
+            coalesce(m.api_cost_usd, 0)::DOUBLE as api_cost_usd
+        FROM _quota_windows o
+        LEFT JOIN matched m ON m.period_id = o.period_id
         ORDER BY o.quota_resets_at, o.segment, o.quota_tool, api_cost_usd DESC, total_tokens DESC
     """).fetchall()
     columns = [item[0] for item in token_db.description]
+    token_db.execute("DROP TABLE _quota_windows")
 
     grouped: dict[tuple[str, int, int, int, str], dict[str, Any]] = {}
     for raw_row in rows:
@@ -1816,6 +2108,21 @@ def _format_mix(mix: list[dict[str, Any]]) -> str:
     return ", ".join(parts)
 
 
+def _format_session_mix(mix: list[dict[str, Any]]) -> str:
+    total = sum(item["api_cost_usd"] or 0 for item in mix)
+    if not mix:
+        return "-"
+    parts = []
+    for item in mix[:3]:
+        share = (item["api_cost_usd"] or 0) / total * 100 if total else 0
+        session = item["session"]
+        if session != "unknown" and len(session) > 8:
+            session = session[:8]
+        mode = f"/{item['rate_mode']}" if item["rate_mode"] != "default" else ""
+        parts.append(f"{item['project']}/{session}/{item['model']}{mode} {share:.0f}%")
+    return ", ".join(parts)
+
+
 def _format_table(headers: list[str], rows: list[list[str]],
                   right_aligned: set[int] | None = None) -> list[str]:
     align_right = right_aligned or set()
@@ -1876,7 +2183,8 @@ def _pace_bucket_label(bucket: dict[str, Any]) -> str:
     return label
 
 
-def print_report(report: dict[str, Any], show_model_mix: bool = False) -> None:
+def print_report(report: dict[str, Any], show_model_mix: bool = False,
+                 show_session_mix: bool = False) -> None:
     rows = []
     targets = []
     calibrations = []
@@ -1917,6 +2225,8 @@ def print_report(report: dict[str, Any], show_model_mix: bool = False) -> None:
             ]
             if show_model_mix:
                 row.append(_format_mix(interval["model_mix"]))
+            if show_session_mix:
+                row.append(_format_session_mix(interval["session_mix"]))
             rows.append(row)
         if has_full_lookback and bucket["forecast_basis"] is None:
             if bucket["remaining_hours"] is None:
@@ -1940,6 +2250,8 @@ def print_report(report: dict[str, Any], show_model_mix: bool = False) -> None:
     ]
     if show_model_mix:
         headers.append("model mix")
+    if show_session_mix:
+        headers.append("session mix")
     if rows:
         for line in _format_table(headers, rows, {2, 4, 5, 6, 8}):
             print(line)
