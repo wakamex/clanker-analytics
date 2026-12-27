@@ -121,7 +121,7 @@ time. A time without an offset is local time; use an ISO offset or `Z` for an ex
 `--window PROVIDER:BUCKET` to restrict the report, such as `--window antigravity:Gemini:1w`. In the
 JSON report the added interval is marked `since_start` and carries `from_used_pct`, `to_used_pct`,
 `quota_delta_pp_per_hour`, and `estimated_exhaustion_at`. `--quota-only` leaves out local-token
-calibration, model mix, and session mix, but does not scan or load token logs. Until enough snapshots have
+calibration, model mix, and session mix, but does not scan or load token logs. `--no-history` skips completed-period history calibration (`token_calibration.history`) when using `--json`, which is faster when only the current lookback rates are needed. Until enough snapshots have
 accumulated, the corresponding row says `collecting history`.
 
 The terminal report shows only complete lookbacks, meaning the selected historical sample covers

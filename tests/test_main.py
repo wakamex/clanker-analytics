@@ -3534,6 +3534,21 @@ class TestDebugHooks(Case):
         assert captured["args"].command == "pace"
         assert captured["args"].session_mix is True
 
+    def test_pace_command_accepts_no_history(self):
+        captured = {}
+
+        def fake_run(args, timer):
+            captured["args"] = args
+            return 0
+
+        with mock.patch("clanker_analytics.main._run", side_effect=fake_run):
+            result = main_mod.main(["pace", "1h", "--json", "--no-history"])
+
+        assert result == 0
+        assert captured["args"].command == "pace"
+        assert captured["args"].json is True
+        assert captured["args"].no_history is True
+
     def test_commands_take_only_their_own_options(self):
         capsys = self.capsys
         for argv in (["table", "--vs", "3d"], ["pace", "--since", "7d"], ["record-quota", "--json"],

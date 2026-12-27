@@ -4785,7 +4785,7 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
                 quota_db, db, lookbacks, COST_PER_ROW,
                 include_inactive=args.all_buckets, pricing_basis=basis, since=args.since,
                 windows=args.window, include_session_mix=args.session_mix,
-                include_history=args.json,
+                include_history=args.json and not args.no_history,
             )
         return _emit_pace_report(args, report)
 
@@ -5109,6 +5109,8 @@ def main(argv: list[str] | None = None):
                       help="Only report a recorded window, such as antigravity:Gemini:1w")
     pace.add_argument("--quota-only", action="store_true",
                       help="Use recorded quota only, without scanning or loading token logs")
+    pace.add_argument("--no-history", action="store_true",
+                      help="Skip completed-period history calibration (faster with --json)")
     command("value", "What each subscription's latest week is worth at API prices",
             quota_db, as_json, plans)
     command("quota-history", "Audit API-equivalent usage across every observed fixed quota "
