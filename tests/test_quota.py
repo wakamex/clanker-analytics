@@ -529,6 +529,33 @@ class TestQuota(Case):
         # An account whose quota never rose has no time in use to pace.
         assert report["inactive_buckets"] == []
 
+    def test_window_pace_ignores_activity_after_window_resets(self):
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                # An expired 5h bucket that rose 4 points over 15 minutes before resetting at 15:00.
+                *_claude_snapshot("2026-10-10T10:00:00Z", 10, "2026-10-17T10:00:00Z", "acct"),
+                replace(
+                    _claude_snapshot("2026-10-10T10:00:00Z", 10, "2026-10-10T15:00:00Z", "acct")[0],
+                    bucket_id="5h", bucket_label="5-hour", window_seconds=18000,
+                    source_sample_id="5h-1",
+                ),
+                replace(
+                    _claude_snapshot("2026-10-10T10:15:00Z", 14, "2026-10-10T15:00:00Z", "acct")[0],
+                    bucket_id="5h", bucket_label="5-hour", window_seconds=18000,
+                    source_sample_id="5h-2",
+                ),
+                # Much later, the weekly bucket rises after the 5h window already reset.
+                *_claude_snapshot("2026-10-12T10:00:00Z", 20, "2026-10-17T10:00:00Z", "acct"),
+                *_claude_snapshot("2026-10-12T10:15:00Z", 25, "2026-10-17T10:00:00Z", "acct"),
+                *_claude_snapshot("2026-10-12T10:30:00Z", 30, "2026-10-17T10:00:00Z", "acct"),
+            ])
+            latest = {sample["bucket_id"]: sample for sample in quota.latest_samples(quota_db)}
+            pace = quota.window_pace(quota_db, latest["5h"], None)
+
+        assert pace is not None
+        assert pace["active_hours"] == approx(15 / 60)
+        assert pace["quota_gained_pct"] == 4
+
     def test_recording_reads_every_cached_claude_account(self):
         tmp_path = self.tmp_path
         monkeypatch = self.monkeypatch

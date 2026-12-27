@@ -509,49 +509,109 @@ def _sample_dict(row: sqlite3.Row) -> dict[str, Any]:
     return sample
 
 
+_MAX_TEXT = "\U0010ffff"
+
+
+def _distinct_series(
+    connection: sqlite3.Connection,
+    providers: Iterable[str] | None = None,
+    windows: Iterable[tuple[str, str]] | None = None,
+) -> list[tuple[str, str, str, str, str]]:
+    """List distinct (provider, account_key, bucket_id, scope_type, scope_id) keys via loose index scan."""
+    window_set = set(windows) if windows is not None else None
+    provider_list = (
+        sorted({provider for provider, _ in window_set})
+        if window_set is not None
+        else (sorted(set(providers)) if providers is not None else None)
+    )
+    series: list[tuple[str, str, str, str, str]] = []
+    if provider_list is not None:
+        for provider in provider_list:
+            row = connection.execute("""
+                SELECT provider, account_key, bucket_id, scope_type, scope_id
+                FROM quota_samples
+                WHERE provider = ?
+                ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+                LIMIT 1
+            """, (provider,)).fetchone()
+            while row is not None:
+                key = (row[0], row[1], row[2], row[3], row[4])
+                if window_set is None or (key[0], key[2]) in window_set:
+                    series.append(key)
+                row = connection.execute("""
+                    SELECT provider, account_key, bucket_id, scope_type, scope_id
+                    FROM quota_samples
+                    WHERE provider = ?
+                      AND (account_key, bucket_id, scope_type, scope_id, effective_at)
+                        > (?, ?, ?, ?, ?)
+                    ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+                    LIMIT 1
+                """, (provider, key[1], key[2], key[3], key[4], _MAX_TEXT)).fetchone()
+        return series
+    row = connection.execute("""
+        SELECT provider, account_key, bucket_id, scope_type, scope_id
+        FROM quota_samples
+        ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+        LIMIT 1
+    """).fetchone()
+    while row is not None:
+        key = (row[0], row[1], row[2], row[3], row[4])
+        series.append(key)
+        row = connection.execute("""
+            SELECT provider, account_key, bucket_id, scope_type, scope_id
+            FROM quota_samples
+            WHERE (provider, account_key, bucket_id, scope_type, scope_id, effective_at)
+                > (?, ?, ?, ?, ?, ?)
+            ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+            LIMIT 1
+        """, (*key, _MAX_TEXT)).fetchone()
+    return series
+
+
+def _account_series(
+    connection: sqlite3.Connection,
+    provider: str,
+    account_key: str,
+) -> list[tuple[str, str, str]]:
+    """List distinct (bucket_id, scope_type, scope_id) keys for one account via loose index scan."""
+    series: list[tuple[str, str, str]] = []
+    row = connection.execute("""
+        SELECT bucket_id, scope_type, scope_id
+        FROM quota_samples
+        WHERE provider = ? AND account_key = ?
+        ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+        LIMIT 1
+    """, (provider, account_key)).fetchone()
+    while row is not None:
+        key = (row[0], row[1], row[2])
+        series.append(key)
+        row = connection.execute("""
+            SELECT bucket_id, scope_type, scope_id
+            FROM quota_samples
+            WHERE provider = ? AND account_key = ?
+              AND (bucket_id, scope_type, scope_id, effective_at) > (?, ?, ?, ?)
+            ORDER BY provider, account_key, bucket_id, scope_type, scope_id, effective_at
+            LIMIT 1
+        """, (provider, account_key, key[0], key[1], key[2], _MAX_TEXT)).fetchone()
+    return series
+
+
 def latest_samples(connection: sqlite3.Connection,
                    windows: Iterable[tuple[str, str]] | None = None) -> list[dict[str, Any]]:
-    if windows:
-        choices = " OR ".join("(provider = ? AND bucket_id = ?)" for _ in windows)
-        parameters = [part for window in windows for part in window]
-        rows = connection.execute(f"""
-            WITH keys AS (
-                SELECT provider, account_key, bucket_id, scope_type, scope_id,
-                       max(effective_at) AS effective_at
-                FROM quota_samples
-                WHERE {choices}
-                GROUP BY 1, 2, 3, 4, 5
-            )
-            SELECT q.* FROM keys k
-            JOIN quota_samples q
-              ON q.provider = k.provider AND q.account_key = k.account_key
-             AND q.bucket_id = k.bucket_id AND q.scope_type = k.scope_type
-             AND q.scope_id = k.scope_id AND q.effective_at = k.effective_at
-        """, parameters).fetchall()
-        latest = {}
-        for row in rows:
-            sample = _sample_dict(row)
-            key = (sample["provider"], sample["account_key"], sample["bucket_id"],
-                   sample["scope_type"], sample["scope_id"])
-            if key not in latest or sample["id"] > latest[key]["id"]:
-                latest[key] = sample
-        return sorted(latest.values(), key=lambda sample: (
-            sample["provider"], sample["bucket_id"], sample["scope_id"]))
-    rows = connection.execute("""
-        SELECT * FROM quota_samples q
-        WHERE id = (
-            SELECT id FROM quota_samples candidate
-            WHERE candidate.provider = q.provider
-              AND candidate.account_key = q.account_key
-              AND candidate.bucket_id = q.bucket_id
-              AND candidate.scope_type = q.scope_type
-              AND candidate.scope_id = q.scope_id
-            ORDER BY candidate.effective_at DESC, candidate.id DESC
+    series = _distinct_series(connection, windows=windows)
+    samples = []
+    for key in series:
+        row = connection.execute("""
+            SELECT * FROM quota_samples
+            WHERE provider = ? AND account_key = ? AND bucket_id = ?
+              AND scope_type = ? AND scope_id = ?
+            ORDER BY effective_at DESC, id DESC
             LIMIT 1
-        )
-        ORDER BY provider, bucket_id, scope_id
-    """).fetchall()
-    return [_sample_dict(row) for row in rows]
+        """, key).fetchone()
+        if row is not None:
+            samples.append(_sample_dict(row))
+    return sorted(samples, key=lambda sample: (
+        sample["provider"], sample["bucket_id"], sample["scope_id"]))
 
 
 def _fixed_window_floor(current: dict[str, Any]) -> str | None:
@@ -575,21 +635,25 @@ def manual_reset_start(connection: sqlite3.Connection, current: dict[str, Any]) 
     if not current["resets_at"]:
         return None
     floor = _fixed_window_floor(current)
-    rows = connection.execute("""
-        SELECT effective_at, used_pct FROM quota_samples
-        WHERE provider = ? AND account_key = ? AND bucket_id = ?
-          AND scope_type = ? AND scope_id = ?
-          AND (? IS NULL OR effective_at >= ?)
-          AND effective_at <= ?
-          AND abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
-        ORDER BY effective_at, id
-    """, (
+    clauses = [
+        "provider = ?", "account_key = ?", "bucket_id = ?",
+        "scope_type = ?", "scope_id = ?",
+    ]
+    params: list[Any] = [
         current["provider"], current["account_key"], current["bucket_id"],
         current["scope_type"], current["scope_id"],
-        floor, floor,
-        current["effective_at"],
-        current["resets_at"],
-    )).fetchall()
+    ]
+    if floor is not None:
+        clauses.append("effective_at >= ?")
+        params.append(floor)
+    clauses.append("effective_at <= ?")
+    params.append(current["effective_at"])
+    clauses.append("abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0")
+    params.append(current["resets_at"])
+    rows = connection.execute(
+        f"SELECT effective_at, used_pct FROM quota_samples WHERE {' AND '.join(clauses)} ORDER BY effective_at, id",
+        params,
+    ).fetchall()
     start = None
     for index in range(1, len(rows)):
         before, after = rows[index - 1][1], rows[index][1]
@@ -609,24 +673,30 @@ def historical_sample(connection: sqlite3.Connection, current: dict[str, Any],
         else None
     )
     segment_start_text = _time_text(segment_start) if segment_start else None
-    row = connection.execute("""
-        SELECT * FROM quota_samples
-        WHERE provider = ? AND account_key = ? AND bucket_id = ?
-          AND scope_type = ? AND scope_id = ? AND effective_at <= ?
-          AND (
-            ? IS NULL
-            OR abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
-          )
-          AND (? IS NULL OR effective_at > ?)
-          AND id != ?
-        ORDER BY effective_at DESC, id DESC
-        LIMIT 1
-    """, (
+    floor = _fixed_window_floor(current) if segment_reset else None
+    clauses = [
+        "provider = ?", "account_key = ?", "bucket_id = ?",
+        "scope_type = ?", "scope_id = ?", "effective_at <= ?",
+    ]
+    params: list[Any] = [
         current["provider"], current["account_key"], current["bucket_id"],
         current["scope_type"], current["scope_id"], _time_text(target),
-        segment_reset, segment_reset, segment_start_text, segment_start_text,
-        current["id"],
-    )).fetchone()
+    ]
+    if segment_start_text is not None and (floor is None or segment_start_text >= floor):
+        clauses.append("effective_at > ?")
+        params.append(segment_start_text)
+    elif floor is not None:
+        clauses.append("effective_at >= ?")
+        params.append(floor)
+    if segment_reset is not None:
+        clauses.append("abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0")
+        params.append(segment_reset)
+    clauses.append("id != ?")
+    params.append(current["id"])
+    row = connection.execute(
+        f"SELECT * FROM quota_samples WHERE {' AND '.join(clauses)} ORDER BY effective_at DESC, id DESC LIMIT 1",
+        params,
+    ).fetchone()
     return _sample_dict(row) if row else None
 
 
@@ -640,26 +710,29 @@ def oldest_segment_sample(connection: sqlite3.Connection,
     )
     segment_start_text = _time_text(segment_start) if segment_start else None
     floor = _fixed_window_floor(current) if segment_reset else None
-    row = connection.execute("""
-        SELECT * FROM quota_samples
-        WHERE provider = ? AND account_key = ? AND bucket_id = ?
-          AND scope_type = ? AND scope_id = ?
-          AND (? IS NULL OR effective_at >= ?)
-          AND (
-            ? IS NULL
-            OR abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0
-          )
-          AND (? IS NULL OR effective_at > ?)
-          AND id != ?
-        ORDER BY effective_at ASC, id ASC
-        LIMIT 1
-    """, (
+    clauses = [
+        "provider = ?", "account_key = ?", "bucket_id = ?",
+        "scope_type = ?", "scope_id = ?",
+    ]
+    params: list[Any] = [
         current["provider"], current["account_key"], current["bucket_id"],
         current["scope_type"], current["scope_id"],
-        floor, floor,
-        segment_reset, segment_reset,
-        segment_start_text, segment_start_text, current["id"],
-    )).fetchone()
+    ]
+    if segment_start_text is not None and (floor is None or segment_start_text >= floor):
+        clauses.append("effective_at > ?")
+        params.append(segment_start_text)
+    elif floor is not None:
+        clauses.append("effective_at >= ?")
+        params.append(floor)
+    if segment_reset is not None:
+        clauses.append("abs((julianday(resets_at) - julianday(?)) * 86400.0) <= 60.0")
+        params.append(segment_reset)
+    clauses.append("id != ?")
+    params.append(current["id"])
+    row = connection.execute(
+        f"SELECT * FROM quota_samples WHERE {' AND '.join(clauses)} ORDER BY effective_at ASC, id ASC LIMIT 1",
+        params,
+    ).fetchone()
     return _sample_dict(row) if row else None
 
 
@@ -682,32 +755,42 @@ def window_pace(connection: sqlite3.Connection, current: dict[str, Any],
         return None
     reset = _parse_time(current["resets_at"])
     start = _time_text(reset - timedelta(seconds=current["window_seconds"]))
+    end = _time_text(reset + timedelta(seconds=60))
     segment_start_text = _time_text(segment_start) if segment_start else None
-    rows = connection.execute("""
-        SELECT bucket_id, scope_type, scope_id, effective_at, used_pct, resets_at
-        FROM quota_samples
-        WHERE provider = ? AND account_key = ? AND effective_at >= ?
-          AND (? IS NULL OR effective_at > ?)
-        ORDER BY bucket_id, scope_type, scope_id, effective_at, id
-    """, (current["provider"], current["account_key"], start,
-          segment_start_text, segment_start_text)).fetchall()
+    if segment_start_text is not None and segment_start_text >= start:
+        lower_clause, lower_value = "effective_at > ?", segment_start_text
+    else:
+        lower_clause, lower_value = "effective_at >= ?", start
     key = (current["bucket_id"], current["scope_type"], current["scope_id"])
-
-    def this_window(row: sqlite3.Row) -> bool:
-        resets = _parse_time(row[5])
-        return tuple(row[:3]) == key and resets is not None and abs((resets - reset).total_seconds()) <= 60
-
     rises = []
     gained = 0.0
-    for earlier, later in zip(rows, rows[1:]):
-        if tuple(earlier[:3]) != tuple(later[:3]) or later[4] <= earlier[4]:
-            continue
-        began, ended = _parse_time(earlier[3]), _parse_time(later[3])
-        if (ended - began).total_seconds() > LOGGED_IN_GAP_SECONDS:
-            continue
-        rises.append((began, ended))
-        if this_window(earlier) and this_window(later):
-            gained += later[4] - earlier[4]
+    for bucket_id, scope_type, scope_id in _account_series(
+        connection, current["provider"], current["account_key"],
+    ):
+        is_target = (bucket_id, scope_type, scope_id) == key
+        rows = connection.execute(
+            f"SELECT effective_at, used_pct, resets_at FROM quota_samples "
+            f"WHERE provider = ? AND account_key = ? AND bucket_id = ? "
+            f"AND scope_type = ? AND scope_id = ? AND {lower_clause} "
+            f"AND effective_at <= ? "
+            f"ORDER BY effective_at, id",
+            (current["provider"], current["account_key"],
+             bucket_id, scope_type, scope_id, lower_value, end),
+        ).fetchall()
+        for earlier, later in zip(rows, rows[1:]):
+            if later[1] <= earlier[1]:
+                continue
+            began, ended = _parse_time(earlier[0]), _parse_time(later[0])
+            if (ended - began).total_seconds() > LOGGED_IN_GAP_SECONDS:
+                continue
+            rises.append((began, ended))
+            if is_target:
+                earlier_reset = _parse_time(earlier[2])
+                later_reset = _parse_time(later[2])
+                if (earlier_reset is not None and later_reset is not None
+                        and abs((earlier_reset - reset).total_seconds()) <= 60
+                        and abs((later_reset - reset).total_seconds()) <= 60):
+                    gained += later[1] - earlier[1]
     active_seconds = 0.0
     stretch: list[datetime] | None = None
     for began, ended in sorted(rises):
@@ -735,21 +818,7 @@ def window_pace(connection: sqlite3.Connection, current: dict[str, Any],
 def last_used(connection: sqlite3.Connection,
               providers: Iterable[str] | None = None) -> dict[tuple[str, str], str]:
     """When each account's quota last rose, in any of its windows."""
-    if providers is not None:
-        listed = sorted(set(providers))
-        if not listed:
-            return {}
-        placeholders = ", ".join("?" for _ in listed)
-        series = connection.execute(f"""
-            SELECT DISTINCT provider, account_key, bucket_id, scope_type, scope_id
-            FROM quota_samples
-            WHERE provider IN ({placeholders})
-        """, listed).fetchall()
-    else:
-        series = connection.execute("""
-            SELECT DISTINCT provider, account_key, bucket_id, scope_type, scope_id
-            FROM quota_samples
-        """).fetchall()
+    series = _distinct_series(connection, providers=providers)
 
     # Scan each series backwards using quota_samples_lookup and stop at its latest rise.
     latest: dict[tuple[str, str], str] = {}
@@ -1116,22 +1185,22 @@ def build_report(connection: sqlite3.Connection, token_db: Any, lookbacks: Itera
         if current["account_key"] != in_use[current["provider"]][2]:
             hidden_bucket_count += 1
             reset = _parse_time(current["resets_at"])
-            pace = window_pace(connection, current, segment_start)
             # Its window is still running, so the quota it has left is still usable.
-            if (pace and reset and reset > _parse_time(newest[current["provider"]])
-                    and (include_inactive or pace["quota_gained_pct"] > 0)):
-                inactive_buckets.append({
-                    **{key: current[key] for key in (
-                        "provider", "account_key", "bucket_id", "bucket_label", "scope_type",
-                        "scope_id", "window_kind", "window_seconds", "used_pct", "resets_at",
-                        "plan")},
-                    "account_label": labels.get((current["provider"], current["account_key"])),
-                    "last_used_at": used.get((current["provider"], current["account_key"])),
-                    "window_pace": pace,
-                    "token_calibration": {
-                        "history": history_calibration(history, current, report_time)},
-                })
-                priced.append(inactive_buckets[-1])
+            if reset and reset > _parse_time(newest[current["provider"]]):
+                pace = window_pace(connection, current, segment_start)
+                if pace and (include_inactive or pace["quota_gained_pct"] > 0):
+                    inactive_buckets.append({
+                        **{key: current[key] for key in (
+                            "provider", "account_key", "bucket_id", "bucket_label", "scope_type",
+                            "scope_id", "window_kind", "window_seconds", "used_pct", "resets_at",
+                            "plan")},
+                        "account_label": labels.get((current["provider"], current["account_key"])),
+                        "last_used_at": used.get((current["provider"], current["account_key"])),
+                        "window_pace": pace,
+                        "token_calibration": {
+                            "history": history_calibration(history, current, report_time)},
+                    })
+                    priced.append(inactive_buckets[-1])
             continue
         tool = PROVIDER_TO_TOOL.get(current["provider"])
         model_patterns = _model_patterns(current)
