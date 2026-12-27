@@ -761,6 +761,53 @@ class TestQuota(Case):
         assert interval["headroom_pct"] == approx(2 / 3 * 100)
         assert interval["guidance"] == "headroom 67%"
 
+    def test_report_breaks_pace_down_by_project_session_and_model(self):
+        tmp_path = self.tmp_path
+        capsys = self.capsys
+        with connect(tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                _sample("2026-08-21T06:00:00Z", 14),
+                _sample("2026-08-21T12:00:00Z", 20),
+            ])
+            token_db = duckdb.connect()
+            token_db.execute("""
+                CREATE TABLE tokens (
+                    tool VARCHAR, project VARCHAR, session VARCHAR, model VARCHAR,
+                    rate_mode VARCHAR, total_tokens BIGINT, cost_usd DOUBLE, timestamp VARCHAR
+                )
+            """)
+            token_db.executemany(
+                "INSERT INTO tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("Codex", "proj-one", "12345678-aaaa", "gpt-5.6-sol", "default",
+                     2000, 6.0, "2026-08-21T07:00:00Z"),
+                    ("Codex", "proj-one", "12345678-aaaa", "gpt-5.6-sol", "default",
+                     500, 1.0, "2026-08-21T08:00:00Z"),
+                    ("Codex", "proj-two", "abcdef12-bbbb", "gpt-5.6-terra", "default",
+                     1000, 3.0, "2026-08-21T09:00:00Z"),
+                ],
+            )
+
+            report = build_report(quota_db, token_db, [parse_duration("6h")], "cost_usd",
+                                  include_session_mix=True)
+
+        interval = report["buckets"][0]["lookbacks"][0]
+        first, second = interval["session_mix"]
+        assert (first["project"], first["session"], first["model"]) == (
+            "proj-one", "12345678-aaaa", "gpt-5.6-sol")
+        assert (first["tokens"], first["api_cost_usd"]) == (2500, 7.0)
+        assert (second["project"], second["session"], second["model"]) == (
+            "proj-two", "abcdef12-bbbb", "gpt-5.6-terra")
+        assert [item["model"] for item in interval["model_mix"]] == [
+            "gpt-5.6-sol", "gpt-5.6-terra"]
+
+        print_report(report, show_session_mix=True)
+        output = capsys.readouterr().out
+        header = next(line for line in output.splitlines() if "projected" in line)
+        assert "session mix" in header
+        assert "proj-one/12345678/gpt-5.6-sol 70%" in output
+        assert "proj-two/abcdef12/gpt-5.6-terra 30%" in output
+
     def test_flat_quantized_quota_uses_token_derived_pace(self):
         tmp_path = self.tmp_path
         with connect(tmp_path / "quota.sqlite3") as quota_db:

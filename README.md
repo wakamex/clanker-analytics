@@ -48,6 +48,7 @@ clanker-analytics pace --quota-only        # skip token logs; quota percentages 
 clanker-analytics pace --json              # versioned machine-readable comparison
 clanker-analytics pace --all-buckets       # include inactive quota buckets
 clanker-analytics pace --model-mix         # include the model mix column
+clanker-analytics pace --session-mix       # include the project, session, and model mix
 clanker-analytics quota-history            # implied full-quota API cost for every observed period
 clanker-analytics model-rates --from 2026-10-14   # API value one quota point holds for each model
 clanker-analytics model-rates --kinds      # also value token kinds, to tell model from token mix
@@ -122,7 +123,7 @@ time. A time without an offset is local time; use an ISO offset or `Z` for an ex
 `--window PROVIDER:BUCKET` to restrict the report, such as `--window antigravity:Gemini:1w`. In the
 JSON report the added interval is marked `since_start` and carries `from_used_pct`, `to_used_pct`,
 `quota_delta_pp_per_hour`, and `estimated_exhaustion_at`. `--quota-only` leaves out local-token
-calibration and model mix, but does not scan or load token logs. Until enough snapshots have
+calibration, model mix, and session mix, but does not scan or load token logs. Until enough snapshots have
 accumulated, the corresponding row says `collecting history`.
 
 The terminal report shows only complete lookbacks, meaning the selected historical sample covers
@@ -135,7 +136,8 @@ are hidden by default. Use `--all-buckets` to inspect them. A nonzero bucket rem
 history is still being collected because its recent activity cannot yet be classified.
 
 The terminal table omits model mix by default. Use `--model-mix` to add it. Model mix remains in
-the JSON report regardless.
+the JSON report regardless. Use `--session-mix` to group the same lookback by project, session, and
+model. The table shows the top three groups; `pace --json --session-mix` includes every group.
 
 ## Quota history audit
 
