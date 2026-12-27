@@ -54,6 +54,7 @@ clanker-analytics model-rates --from 2026-10-14   # API value one quota point ho
 clanker-analytics model-rates --kinds      # also value token kinds, to tell model from token mix
 clanker-analytics value                    # API-equivalent value of each subscription vs its price
 clanker-analytics value --plan codex=pro_500     # what-if with a different plan or price
+clanker-analytics hourly --since 7d --json # hourly quota pp, API cost, and subscription cost per plan
 clanker-analytics sql "SELECT ..."         # custom SQL against the 'tokens' table
 clanker-analytics table --prices current   # reprice all usage at today's API rates
 clanker-analytics table --refresh          # rebuild the cache first

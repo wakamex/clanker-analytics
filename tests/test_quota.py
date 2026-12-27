@@ -1394,3 +1394,46 @@ class TestQuota(Case):
         )
         assert agy["plan"] == "ultra_200"
         assert agy["pricing_flags"] == ["fallback_pricing"]
+
+    def test_hourly_report_aggregates_pp_api_and_sub_without_account_ids(self):
+        with connect(self.tmp_path / "quota.sqlite3") as quota_db:
+            insert_samples(quota_db, [
+                # Two Claude max_20x accounts gaining 2pp and 1pp in hour 14:00-15:00Z.
+                *_claude_snapshot("2026-10-10T14:00:00Z", 10.0, "2026-10-17T10:00:00Z", "acct-secret-1"),
+                *_claude_snapshot("2026-10-10T15:00:00Z", 12.0, "2026-10-17T10:00:00Z", "acct-secret-1"),
+                *_claude_snapshot("2026-10-10T14:00:00Z", 20.0, "2026-10-15T10:00:00Z", "acct-secret-2"),
+                *_claude_snapshot("2026-10-10T15:00:00Z", 21.0, "2026-10-15T10:00:00Z", "acct-secret-2"),
+            ])
+            token_db = duckdb.connect()
+            token_db.execute("""
+                CREATE TABLE tokens (
+                    tool VARCHAR, model VARCHAR, timestamp VARCHAR,
+                    date VARCHAR, api_cost_usd DOUBLE, billing VARCHAR
+                )
+            """)
+            token_db.execute("""
+                INSERT INTO tokens VALUES
+                ('Claude Code', 'claude-opus-5-6', '2026-10-10T14:25:00Z', '2026-10-10', 12.5, 'subscription'),
+                ('Claude Code', 'claude-opus-5-6', '2026-10-10T14:40:00Z', '2026-10-10', 7.5, 'subscription'),
+                ('Claude Code', 'claude-opus-5-6', '2026-10-10T14:50:00Z', '2026-10-10', 99.0, 'credits')
+            """)
+            now = datetime(2026, 10, 10, 15, 30, tzinfo=timezone.utc)
+            report = quota.build_hourly_report(quota_db, token_db, hours=3, now=now)
+
+        assert report["hours"] == [
+            "2026-10-10T13:00:00Z",
+            "2026-10-10T14:00:00Z",
+            "2026-10-10T15:00:00Z",
+        ]
+        assert report["current_hour_fraction"] == approx(0.5)
+        [claude] = report["plans"]
+        assert claude["provider"] == "claude"
+        assert claude["accounts"] == 2
+        assert claude["monthly_usd"] == approx(400.0)
+        assert claude["pp"] == [0.0, 3.0, 0.0]
+        assert claude["api_usd"] == [0.0, 20.0, 0.0]
+        expected_sub = 3.0 / 100.0 * (200.0 * 7.0 / (365.25 / 12.0))
+        assert claude["sub_usd"][1] == approx(expected_sub, abs=1e-2)
+        dumped = json.dumps(report)
+        assert "acct-secret-1" not in dumped
+        assert "acct-secret-2" not in dumped

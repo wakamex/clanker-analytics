@@ -4810,6 +4810,29 @@ def _run(args: argparse.Namespace, timing: DebugTimer | None = None) -> int:
                     print_breaks(result["breaks"])
         return 0
 
+    if args.command == "hourly":
+        from clanker_analytics.quota import (
+            build_hourly_report, connect, parse_duration, print_hourly_report,
+        )
+        since_seconds = parse_duration(args.since) if args.since else 7 * 86400
+        hours = max(1, (since_seconds + 3599) // 3600)
+        with timer.span("detect plans"):
+            plans = plans_for(args)
+        with connect(Path(args.quota_db), read_only=True) as quota_db:
+            report = build_hourly_report(
+                quota_db, db, hours=hours, cost_expression=COST_PER_ROW,
+                pricing_basis=basis, plans=plans,
+                forced={tool for tool, _ in args.plan},
+            )
+        if args.json:
+            print(json.dumps(report, separators=(",", ":")))
+        elif report["plans"]:
+            print_hourly_report(report)
+        else:
+            print("No hourly usage found.")
+            return 1
+        return 0
+
     if args.command in ("quota-history", "value"):
         from clanker_analytics.quota import (
             account_labels, build_quota_history, build_value_report, connect, print_quota_history,
@@ -5113,6 +5136,10 @@ def main(argv: list[str] | None = None):
                       help="Skip completed-period history calibration (faster with --json)")
     command("value", "What each subscription's latest week is worth at API prices",
             quota_db, as_json, plans)
+    hourly = command("hourly", "Hourly quota pp, API cost, and subscription cost per featured plan",
+                     quota_db, as_json, plans)
+    hourly.add_argument("--since", type=str, default="7d", metavar="DURATION",
+                        help="Lookback duration such as 24h, 7d, or 30d (default: 7d)")
     command("quota-history", "Audit API-equivalent usage across every observed fixed quota "
                              "period", quota_db, as_json)
     command("record-quota", "Fetch and retain current provider quota percentages", quota_db)

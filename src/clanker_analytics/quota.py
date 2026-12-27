@@ -2369,3 +2369,270 @@ def print_report(report: dict[str, Any], show_model_mix: bool = False,
                 f"{collecting} without complete lookbacks"
             )
         print(f"\nSkipped {' and '.join(reasons)}. Use --all-buckets to show them.")
+
+
+# Primary quota window per featured provider:
+# (quota_provider, public_key, token_tool, scope_id, min_window_seconds, max_window_seconds)
+HOURLY_PROVIDER_SPECS = (
+    ("anthropic", "claude", "Claude Code", "", 604800, 604800),
+    ("openai", "codex", "Codex", "", 604800, 604800),
+    ("antigravity", "agy", "Agy", "Gemini", 604800, 604800),
+    ("zai", "zcode", "Zcode", "", 604800, 604800),
+    ("cursor", "cursor", "Cursor", "", 28 * 86400, 32 * 86400),
+    ("devin", "devin", "Devin", "", 604800, 604800),
+    ("opencode", "opencode", "OpenCode", "", 604800, 604800),
+    ("muse", "muse-code", "Muse", "", 604800, 604800),
+)
+
+MONTH_DAYS = 365.25 / 12.0
+
+
+def _resolve_snapshot_monthly_usd(
+    provider: str,
+    tool: str,
+    observed_plan: str | None,
+    at: datetime,
+    plans: dict[str, tuple[str, float]],
+    forced: set[str],
+) -> float:
+    """Resolve the monthly subscription price in USD for one quota snapshot."""
+    plan_tool = PLAN_TOOLS.get(tool, tool)
+    if tool in forced and tool in plans:
+        return plans[tool][1]
+    if plan_tool in forced and plan_tool in plans:
+        return plans[plan_tool][1]
+    normalized = recorded_plan(provider, observed_plan)
+    if normalized:
+        price = plan_price(plan_tool, normalized, at=at)
+        if price:
+            return price
+    for key in (tool, plan_tool):
+        if key in plans and plans[key][1]:
+            return plans[key][1]
+    return 0.0
+
+
+def build_hourly_report(
+    connection: sqlite3.Connection,
+    token_db: Any,
+    hours: int = 168,
+    cost_expression: str = "coalesce(api_cost_usd, 0)",
+    pricing_basis: str = "",
+    plans: dict[str, tuple[str, float]] | None = None,
+    forced: Iterable[str] = (),
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Hourly quota pp, API-equivalent USD, and subscription-equivalent USD per featured plan.
+
+    Returns only aggregated public series per provider with no account keys, emails,
+    project names, models, or sessions.
+    """
+    hours = max(1, int(hours))
+    plans_map = dict(plans or {})
+    forced_set = set(forced)
+    report_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    hour_floor = report_time.replace(minute=0, second=0, microsecond=0)
+    end = hour_floor + timedelta(hours=1)
+    start = end - timedelta(hours=hours)
+    current_hour_fraction = max(
+        0.0, min(1.0, (report_time - hour_floor).total_seconds() / 3600.0)
+    )
+    anchor_start = start - timedelta(hours=24)
+    start_text = _time_text(anchor_start)
+    end_text = _time_text(end)
+
+    # Index all matching series once via loose index scan.
+    all_series = _distinct_series(connection)
+    series_by_provider: dict[str, list[tuple[str, str, str, str, str]]] = {}
+    for key in all_series:
+        series_by_provider.setdefault(key[0], []).append(key)
+
+    # Fetch hourly API-equivalent USD for all tools in one DuckDB scan.
+    api_by_tool: dict[tuple[str, bool], list[float]] = {}
+    if token_db is not None:
+        ensure_billing_column(token_db)
+        token_columns = {row[0] for row in token_db.execute("DESCRIBE tokens").fetchall()}
+        date_clause, date_params = _date_bounds_clause(token_columns, start, end)
+        start_epoch = start.timestamp()
+        rows = token_db.execute(f"""
+            SELECT
+                tool,
+                lower(coalesce(model, '')) LIKE '%gemini%' AS is_gemini,
+                CAST(floor((epoch(try_cast(timestamp AS TIMESTAMPTZ)) - ?) / 3600.0) AS BIGINT) AS idx,
+                sum({cost_expression})::DOUBLE AS api_usd
+            FROM tokens
+            WHERE ({SUBSCRIPTION_USAGE} OR tool IN ('Cursor', 'Devin')){date_clause}
+              AND try_cast(timestamp AS TIMESTAMPTZ) >= ?
+              AND try_cast(timestamp AS TIMESTAMPTZ) < ?
+            GROUP BY 1, 2, 3
+        """, [start_epoch, *date_params, start, end]).fetchall()
+        for tool_name, is_gemini, idx, usd in rows:
+            if idx is None or not (0 <= idx < hours) or not usd:
+                continue
+            bucket = api_by_tool.setdefault((tool_name, bool(is_gemini)), [0.0] * hours)
+            bucket[int(idx)] += float(usd)
+
+    hour_labels = [_time_text(start + timedelta(hours=i)) for i in range(hours)]
+    plan_entries = []
+
+    for quota_provider, public_key, tool, scope_id, min_win, max_win in HOURLY_PROVIDER_SPECS:
+        pp_buckets = [0.0] * hours
+        sub_buckets = [0.0] * hours
+        api_buckets = [0.0] * hours
+        if quota_provider == "antigravity":
+            src_api = api_by_tool.get((tool, True))
+            if src_api:
+                api_buckets = list(src_api)
+        else:
+            for flag in (False, True):
+                src_api = api_by_tool.get((tool, flag))
+                if src_api:
+                    for i, val in enumerate(src_api):
+                        api_buckets[i] += val
+
+        # Group matching primary-window rows by account_key so e.g. cursor 30d->31d rollovers
+        # stay one continuous series per account.
+        by_account: dict[str, list[tuple]] = {}
+        for key in series_by_provider.get(quota_provider, ()):
+            _, account_key, _, s_type, s_id = key
+            if scope_id:
+                if s_id != scope_id:
+                    continue
+            else:
+                if s_type != "account" or s_id != "":
+                    continue
+            rows = connection.execute("""
+                SELECT effective_at, used_pct, resets_at, window_seconds, plan, id
+                FROM quota_samples
+                WHERE provider = ? AND account_key = ? AND bucket_id = ?
+                  AND scope_type = ? AND scope_id = ?
+                  AND effective_at >= ? AND effective_at <= ?
+                  AND window_seconds BETWEEN ? AND ?
+                ORDER BY effective_at, id
+            """, (*key, start_text, end_text, min_win, max_win)).fetchall()
+            if rows:
+                by_account.setdefault(account_key, []).extend(rows)
+
+        active_accounts = 0
+        latest_plan: str | None = None
+        latest_window_seconds: int | None = None
+        current_monthly_usd = 0.0
+        latest_seen: datetime | None = None
+
+        for account_key, acct_rows in sorted(by_account.items()):
+            acct_rows.sort(key=lambda r: (r[0], r[5]))
+            # Track active status and latest metadata for this account.
+            last_eff, _, last_reset, last_win, last_plan, _ = acct_rows[-1]
+            last_eff_dt = _parse_time(last_eff)
+            last_reset_dt = _parse_time(last_reset)
+            if last_eff_dt and (latest_seen is None or last_eff_dt > latest_seen):
+                latest_seen = last_eff_dt
+                latest_plan = recorded_plan(quota_provider, last_plan) or last_plan
+                latest_window_seconds = int(last_win) if last_win else latest_window_seconds
+            if last_reset_dt and last_reset_dt > report_time:
+                active_accounts += 1
+                acct_monthly = _resolve_snapshot_monthly_usd(
+                    quota_provider, tool, last_plan, last_eff_dt or report_time,
+                    plans_map, forced_set,
+                )
+                current_monthly_usd += acct_monthly
+
+            prev = None
+            for eff, pct, resets_at, win_secs, snap_plan, _ in acct_rows:
+                at = _parse_time(eff)
+                if at is None or pct is None:
+                    continue
+                reset_dt = _parse_time(resets_at)
+                if prev is not None:
+                    p_at, p_pct, p_reset = prev
+                    same_window = (
+                        p_reset is not None and reset_dt is not None
+                        and abs((reset_dt - p_reset).total_seconds()) <= 3600
+                    ) or (p_reset is None and reset_dt is None)
+                    if same_window:
+                        if pct <= p_pct - MANUAL_RESET_DROP:
+                            step = max(0.0, float(pct))
+                        else:
+                            step = max(0.0, float(pct) - float(p_pct))
+                        began = p_at
+                    else:
+                        step = max(0.0, float(pct))
+                        began = max(p_at, p_reset) if (p_reset and p_reset < at) else p_at
+                    span = (at - began).total_seconds()
+                    if step > 0 and 0 < span <= 86400:
+                        clipped_start = max(began, start)
+                        clipped_end = min(at, end)
+                        if clipped_end > clipped_start:
+                            monthly = _resolve_snapshot_monthly_usd(
+                                quota_provider, tool, snap_plan, at, plans_map, forced_set,
+                            )
+                            win_s = int(win_secs) if win_secs else min_win
+                            window_price = monthly * (win_s / 86400.0) / MONTH_DAYS
+                            sub_step = (step / 100.0) * window_price if monthly else 0.0
+                            first_idx = int((clipped_start - start).total_seconds() // 3600)
+                            last_idx = min(
+                                hours - 1,
+                                int(((clipped_end - start).total_seconds() - 1e-9) // 3600),
+                            )
+                            for idx in range(first_idx, last_idx + 1):
+                                b_start = start + timedelta(hours=idx)
+                                b_end = b_start + timedelta(hours=1)
+                                overlap = (min(clipped_end, b_end) - max(clipped_start, b_start)).total_seconds()
+                                if overlap > 0:
+                                    share = overlap / span
+                                    pp_buckets[idx] += step * share
+                                    sub_buckets[idx] += sub_step * share
+                prev = (at, float(pct), reset_dt)
+
+        has_activity = (
+            active_accounts > 0
+            or any(v > 0 for v in pp_buckets)
+            or any(v > 0 for v in api_buckets)
+        )
+        if not has_activity:
+            continue
+        plan_entries.append({
+            "provider": public_key,
+            "plan": latest_plan,
+            "accounts": active_accounts or len(by_account) or 1,
+            "window_seconds": latest_window_seconds or min_win,
+            "monthly_usd": round(current_monthly_usd, 2) if current_monthly_usd else None,
+            "pp": [round(v, 3) for v in pp_buckets],
+            "api_usd": [round(v, 3) for v in api_buckets],
+            "sub_usd": [round(v, 3) for v in sub_buckets],
+        })
+
+    return {
+        "schema_version": 1,
+        "report_type": "hourly_usage",
+        "generated_at": _time_text(report_time),
+        "pricing_basis": pricing_basis,
+        "hours": hour_labels,
+        "current_hour_fraction": round(current_hour_fraction, 4),
+        "plans": plan_entries,
+    }
+
+
+def print_hourly_report(report: dict[str, Any]) -> None:
+    total_hours = len(report["hours"]) - 1 + float(report.get("current_hour_fraction", 1.0))
+    total_hours = max(total_hours, 1e-6)
+    rows = []
+    for entry in report["plans"]:
+        pp_total = sum(entry["pp"])
+        api_total = sum(entry["api_usd"])
+        sub_total = sum(entry["sub_usd"])
+        mult = f"{api_total / sub_total:.1f}x" if sub_total > 0 else "-"
+        rows.append([
+            entry["provider"],
+            entry["plan"] or "-",
+            str(entry["accounts"]),
+            f"${entry['monthly_usd']:.2f}" if entry["monthly_usd"] else "-",
+            f"{pp_total:.1f}",
+            f"{pp_total / total_hours:.3f}",
+            f"${api_total:,.2f}",
+            f"${sub_total:,.2f}",
+            mult,
+        ])
+    headers = ["provider", "plan", "accts", "plan/mo", "pp", "pp/h", "$api", "$sub", "api/sub"]
+    for line in _format_table(headers, rows, {2, 3, 4, 5, 6, 7, 8}):
+        print(line)

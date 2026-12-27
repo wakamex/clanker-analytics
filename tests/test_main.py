@@ -3725,3 +3725,23 @@ class TestPlanSettings(Case):
         assert main_mod.plans_for(args) == {
             "Codex": ("pro_500", 500), "Claude Code": ("max_5x", 100),
         }
+
+    def test_plan_price_resolves_devin_case_insensitively_and_opencode_custom(self):
+        from clanker_analytics.pricing import plan_choice, plan_price
+        assert plan_price("Devin", "Pro") == 20
+        assert plan_choice("opencode", 10) == ("OpenCode", ("custom", 10.0))
+        assert plan_choice("cursor", 20) == ("Cursor", ("custom", 20.0))
+
+    def test_hourly_command_parses_since_and_plan(self):
+        captured = {}
+
+        def fake_run(args, timer):
+            captured["args"] = args
+            return 0
+
+        with mock.patch("clanker_analytics.main._run", side_effect=fake_run):
+            assert main_mod.main(["hourly", "--since", "30d", "--json", "--plan", "opencode=10"]) == 0
+        assert captured["args"].command == "hourly"
+        assert captured["args"].since == "30d"
+        assert captured["args"].json is True
+        assert captured["args"].plan == [("OpenCode", ("custom", 10.0))]

@@ -31,7 +31,10 @@ TOOL_PROVIDERS = {
 PLAN_PROVIDERS = {
     "Claude Code": "anthropic",
     "Codex": "openai",
+    "Cursor": "cursor",
+    "Devin": "cognition",
     "Gemini": "google",
+    "Muse": "meta",
     "Zcode": "zai",
 }
 
@@ -58,7 +61,16 @@ def refresh_prices() -> None:
 
 
 # Tool names accepted in plan settings, for the tools whose usage package reports a plan.
-PLAN_KEYS = {"claude": "Claude Code", "codex": "Codex", "gemini": "Gemini", "zcode": "Zcode"}
+PLAN_KEYS = {
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "cursor": "Cursor",
+    "devin": "Devin",
+    "gemini": "Gemini",
+    "muse": "Muse",
+    "opencode": "OpenCode",
+    "zcode": "Zcode",
+}
 
 CONFIG_PATH = (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
                / "clanker-analytics" / "config.toml")
@@ -69,22 +81,36 @@ CONFIG_PATH = (Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 GOOGLE_TIERS = {"g1-pro-tier": "pro", "g1-ultra-lite-tier": "ultra_100",
                 "g1-ultra-tier": "ultra_200"}
 
+MUSE_PLANS = {
+    "Muse Code Everyday Usage": "everyday",
+    "Muse Code High Usage": "high",
+    "Muse Code Power Usage": "power",
+    "Muse Code Maximum Usage": "maximum",
+}
+
 
 def normalize_plan(plan: str) -> str:
     """A usage package's plan name as the model-prices plan id. Google plans are reported
     as "Google AI Ultra (g1-ultra-lite-tier)", the name followed by the tier id."""
-    tier = re.fullmatch(r".*\((g1-[a-z-]+)\)", plan.strip())
+    stripped = plan.strip()
+    if stripped in MUSE_PLANS:
+        return MUSE_PLANS[stripped]
+    tier = re.fullmatch(r".*\((g1-[a-z-]+)\)", stripped)
     if tier and tier.group(1) in GOOGLE_TIERS:
         return GOOGLE_TIERS[tier.group(1)]
-    if plan in GOOGLE_TIERS:
-        return GOOGLE_TIERS[plan]
-    return plan.replace("default_claude_", "")
+    if stripped in GOOGLE_TIERS:
+        return GOOGLE_TIERS[stripped]
+    return stripped.replace("default_claude_", "")
 
 
 def plan_price(tool: str, plan: str, at: datetime | str | None = None) -> float:
     """Monthly price of a detected plan, or 0 when model-prices has no price for it."""
     provider = PLAN_PROVIDERS.get(tool)
-    found = model_prices.plan(provider, plan, at=at) if provider else None
+    if not provider or not plan:
+        return 0
+    found = model_prices.plan(provider, plan, at=at)
+    if found is None and plan != plan.lower():
+        found = model_prices.plan(provider, plan.lower(), at=at)
     return found.usd_per_month if found else 0
 
 
@@ -101,9 +127,12 @@ def plan_choice(key: str, value: object) -> tuple[str, tuple[str, float]]:
         except ValueError:
             price = plan_price(tool, str(value))
             if not price:
-                known = ", ".join(model_prices.plan_ids(PLAN_PROVIDERS[tool]))
-                raise ValueError(f"no {key} plan {value!r}; use one of {known}, "
-                                 "or a monthly USD price") from None
+                provider = PLAN_PROVIDERS.get(tool)
+                known = ", ".join(model_prices.plan_ids(provider)) if provider else ""
+                if known:
+                    raise ValueError(f"no {key} plan {value!r}; use one of {known}, "
+                                     "or a monthly USD price") from None
+                raise ValueError(f"no {key} plan {value!r}; pass a monthly USD price") from None
             return tool, (str(value), price)
     if price <= 0:
         raise ValueError(f"{key} plan price must be positive")
